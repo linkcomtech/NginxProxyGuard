@@ -1167,18 +1167,19 @@ func registerTestRoutes(v1 *echo.Group, c *Container) {
 		}
 
 		upstreamURL := upstreamProbeURL(host)
+		domain := host.ProbeDomain()
 		if !loopback {
 			client := &http.Client{
 				Timeout: 5 * time.Second,
 				Transport: &http.Transport{
-					TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+					TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: domain},
 				},
 				CheckRedirect: func(req *http.Request, via []*http.Request) error {
 					return http.ErrUseLastResponse
 				},
 			}
 
-			req, err := http.NewRequest("HEAD", upstreamURL, nil)
+			req, err := upstreamProbeRequest(upstreamURL, domain)
 			if err != nil {
 				return ec.JSON(http.StatusOK, map[string]interface{}{
 					"status":   config.StatusError,
@@ -1201,7 +1202,7 @@ func registerTestRoutes(v1 *echo.Group, c *Container) {
 		// A loopback forward host goes to the nginx container straight away. A
 		// private IP (docker internal) or an IPv6 address is retried there.
 		if loopback || probeUpstreamFromNginx(host.ForwardHost) {
-			if code := probeUpstreamViaNginx(ec.Request().Context(), c.Config.NginxContainer, upstreamURL); code > 0 {
+			if code := probeUpstreamViaNginx(ec.Request().Context(), c.Config.NginxContainer, upstreamURL, domain); code > 0 {
 				return ec.JSON(http.StatusOK, map[string]interface{}{
 					"status":      config.StatusOK,
 					"host":        host,
@@ -1230,6 +1231,14 @@ func upstreamProbeURL(host *model.ProxyHost) string {
 	return fmt.Sprintf("%s://%s", host.ForwardScheme, net.JoinHostPort(model.NormalizeForwardHost(host.ForwardHost), strconv.Itoa(host.ForwardPort)))
 }
 
+func upstreamProbeRequest(upstreamURL, domain string) (*http.Request, error) {
+	req, err := http.NewRequest(http.MethodHead, upstreamURL, nil)
+	if err == nil && domain != "" {
+		req.Host = domain
+	}
+	return req, err
+}
+
 // probeUpstreamFromNginx reports whether a failed health check is retried from
 // the nginx container, which runs in host network mode and so reaches what the
 // API container may not: a private address can sit on a docker network only
@@ -1254,31 +1263,45 @@ func forwardHostIsLoopback(forwardHost string) bool {
 // backendProbe asks a backend for its start page the way nginx will reach it: a
 // name is looked up by nginx, which may know fewer names than this container.
 func backendProbe(nginxContainer string) handler.BackendProbe {
-	return func(ctx context.Context, scheme, host string, port int) int {
+	return func(ctx context.Context, scheme, domain, host string, port int) int {
 		url := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, strconv.Itoa(port)))
 		if net.ParseIP(host) != nil && !forwardHostIsLoopback(host) {
-			if code := requestUpstream(ctx, url, ""); code > 0 {
+			if code := requestUpstream(ctx, url, domain); code > 0 {
 				return code
 			}
 		}
-		return probeUpstreamViaNginx(ctx, nginxContainer, url)
+		return probeUpstreamViaNginx(ctx, nginxContainer, url, domain)
 	}
 }
 
 // probeUpstreamViaNginx requests the upstream from inside the nginx container,
 // which dials it the way proxy_pass does. It returns the status code, or 0
 // when nothing answered.
-func probeUpstreamViaNginx(ctx context.Context, container, upstreamURL string) int {
+func probeUpstreamViaNginx(ctx context.Context, container, upstreamURL, domain string) int {
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(probeCtx, "docker", "exec", container,
-		"curl", "-sk", "--head", "--max-time", "4",
-		"-o", "/dev/null", "-w", "%{http_code}", upstreamURL).CombinedOutput()
+	args := append([]string{"exec", container, "curl"}, upstreamProbeCurlArgs(upstreamURL, domain)...)
+	output, err := exec.CommandContext(probeCtx, "docker", args...).CombinedOutput()
 	if err != nil {
 		return 0
 	}
 	code, _ := strconv.Atoi(strings.TrimSpace(string(output)))
 	return code
+}
+
+// upstreamProbeCurlArgs names the site in the request and, for HTTPS, in the TLS
+// handshake too, as proxy_ssl_name does. curl takes that name from the URL, so
+// the URL names the site and --connect-to says where to connect.
+func upstreamProbeCurlArgs(upstreamURL, domain string) []string {
+	args := []string{"-sk", "--head", "--max-time", "4", "-o", "/dev/null", "-w", "%{http_code}"}
+	if domain != "" {
+		args = append(args, "--header", "Host: "+domain)
+		if target, ok := strings.CutPrefix(upstreamURL, "https://"); ok {
+			args = append(args, "--connect-to", "::"+target)
+			upstreamURL = "https://" + domain + "/"
+		}
+	}
+	return append(args, upstreamURL)
 }
 
 // probeStreamViaNginx opens a TCP connection to a stream upstream from inside

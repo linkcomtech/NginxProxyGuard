@@ -388,6 +388,17 @@ type ProxyHost struct {
 	UpdatedAt time.Time       `json:"updated_at"`
 }
 
+// ProbeDomain is the name the checks of an HTTP backend send, the first one that
+// is not a wildcard. Empty when there is none: the backend's address is sent then.
+func (h *ProxyHost) ProbeDomain() string {
+	for _, domain := range h.DomainNames {
+		if !strings.HasPrefix(domain, "*") && ValidateDomainName(domain) {
+			return domain
+		}
+	}
+	return ""
+}
+
 func (h *ProxyHost) IsStream() bool {
 	if h == nil {
 		return false

@@ -1,11 +1,112 @@
 package bootstrap
 
 import (
+	"crypto/tls"
+	"errors"
+	"io"
+	"log"
 	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"slices"
 	"testing"
 
 	"nginx-proxy-guard/internal/model"
 )
+
+func TestUpstreamProbeHostName(t *testing.T) {
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{[]string{"one.example.com", "two.example.com"}, "one.example.com"},
+		{[]string{"*.example.com", "two.example.com"}, "two.example.com"},
+		{[]string{"*.example.com"}, ""},
+		{[]string{"bad\r\nHost: other.example.com"}, ""},
+		{nil, ""},
+	} {
+		host := model.ProxyHost{DomainNames: tc.names}
+		if got := host.ProbeDomain(); got != tc.want {
+			t.Errorf("ProbeDomain(%q) = %q, want %q", tc.names, got, tc.want)
+		}
+	}
+}
+
+func TestUpstreamProbeVirtualHost(t *testing.T) {
+	const domain = "app.example.com"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.Host != domain {
+			// A default server that drops names it does not know.
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+
+	for _, names := range [][]string{{"*.example.com"}, {"*.example.com", domain}, {domain}} {
+		host := model.ProxyHost{DomainNames: names}
+		name := host.ProbeDomain()
+		req, err := upstreamProbeRequest(backend.URL, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := backend.Client().Do(req)
+		if err == nil {
+			resp.Body.Close()
+			if name == "" || resp.StatusCode != http.StatusNoContent {
+				t.Errorf("unexpected response for Host=%q: %d", name, resp.StatusCode)
+			}
+		} else if name != "" {
+			t.Fatal(err)
+		}
+		args := upstreamProbeCurlArgs(backend.URL, name)
+		if args[len(args)-1] != backend.URL || !slices.Contains(args, "--head") ||
+			slices.Contains(args, "--header") != (name != "") || (name != "" && !slices.Contains(args, "Host: "+name)) {
+			t.Fatalf("unexpected curl args: %q", args)
+		}
+		if _, err := exec.LookPath("curl"); err == nil {
+			out, err := exec.Command("curl", append([]string{"-q", "--noproxy", "*"}, args...)...).CombinedOutput()
+			if (err == nil) != (name != "") || (err == nil && string(out) != "204") {
+				t.Errorf("curl Host=%q: got %q, %v", name, out, err)
+			}
+		}
+	}
+}
+
+// The same over HTTPS: such a backend may already hang up on a TLS handshake
+// that does not name one of its sites.
+func TestUpstreamProbeVirtualHostTLS(t *testing.T) {
+	const domain = "app.example.com"
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != domain {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	backend.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		if hello.ServerName != domain {
+			return nil, errors.New("unknown site")
+		}
+		return nil, nil
+	}}
+	backend.Config.ErrorLog = log.New(io.Discard, "", 0)
+	backend.StartTLS()
+	defer backend.Close()
+
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("no curl")
+	}
+	for name, want := range map[string]string{domain: "204", "": "000"} {
+		out, _ := exec.Command("curl", append([]string{"-q", "--noproxy", "*"}, upstreamProbeCurlArgs(backend.URL, name)...)...).Output()
+		if string(out) != want {
+			t.Errorf("curl naming %q: got %q, want %s", name, out, want)
+		}
+	}
+	args := upstreamProbeCurlArgs("https://[2001:db8::1]:8443", domain)
+	if !slices.Contains(args, "::[2001:db8::1]:8443") || args[len(args)-1] != "https://"+domain+"/" {
+		t.Errorf("IPv6 backend: %q", args)
+	}
+}
 
 // POST /test/proxy-host/:id, the list's health dot, probes this URL. An IPv6
 // forward host must come out bracketed exactly once: net/url rejects both
