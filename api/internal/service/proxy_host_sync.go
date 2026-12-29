@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 
 	"nginx-proxy-guard/internal/metrics"
@@ -39,7 +41,7 @@ func (s *ProxyHostService) buildHostRender(ctx context.Context, host *model.Prox
 			return render, fmt.Errorf("failed to get WAF exclusions for host %s: %w", host.ID, err)
 		}
 		render.WAFExclusions = mergedExclusions
-		render.WAFAllowedIPs = s.getPriorityAllowIPs(ctx, host.ID)
+		render.WAFAllowedIPs = priorityAllowIPs(configData)
 	}
 	return render, nil
 }
@@ -63,7 +65,8 @@ func (s *ProxyHostService) SetRedirectHostRepo(repo redirectHostsByCertificate) 
 // hosts matter even when no proxy host uses the cert: their configs embed the
 // cert file paths, and without a reload nginx keeps serving the old
 // certificate from memory until an unrelated reload happens.
-func (s *ProxyHostService) RegenerateConfigsForCertificate(ctx context.Context, certificateID string) error {
+// first: the hosts have been without this certificate until now.
+func (s *ProxyHostService) RegenerateConfigsForCertificate(ctx context.Context, certificateID string, first bool) error {
 	hosts, err := s.repo.GetByCertificateID(ctx, certificateID)
 	if err != nil {
 		return fmt.Errorf("failed to get proxy hosts for certificate %s: %w", certificateID, err)
@@ -104,8 +107,44 @@ func (s *ProxyHostService) RegenerateConfigsForCertificate(ctx context.Context, 
 		renders = append(renders, render)
 	}
 
-	// Single lock acquisition: write all + test + reload, rollback on failure
-	return s.nginx.RegenerateConfigsAtomicWithRedirects(ctx, renders, redirectHosts, true)
+	// Single lock acquisition: write all + test + reload, rollback on failure.
+	// Once more without a host whose own settings nginx refuses: the others get
+	// their certificate, and only it says what is wrong.
+	var refused error
+	note := context.WithoutCancel(ctx) // what came of it is stored in any case
+	for {
+		err = s.nginx.RegenerateConfigsAtomicWithRedirects(ctx, renders, redirectHosts, true)
+		if err == nil || errors.Is(err, nginx.ErrReloadRejected) {
+			break
+		}
+		bad := findHostByConfigError(hosts, err.Error())
+		at := slices.IndexFunc(renders, func(r nginx.HostConfigRender) bool { return bad != nil && r.Data.Host.ID == bad.ID })
+		if at < 0 {
+			break
+		}
+		log.Printf("[Certificate] nginx refuses the settings of %s, trying the other hosts of certificate %s: %v", bad.DomainNames[0], certificateID, err)
+		_ = s.repo.UpdateConfigStatus(note, bad.ID, "error", err.Error())
+		refused = err
+		if renders = slices.Delete(renders, at, at+1); len(renders) == 0 && len(redirectHosts) == 0 {
+			return refused
+		}
+	}
+	if err != nil {
+		// Nobody waits for this: a host that has had no certificate so far says
+		// that it still has none. The others go on with the one they had.
+		if first {
+			for _, r := range renders {
+				_ = s.repo.UpdateConfigStatus(note, r.Data.Host.ID, "error", err.Error())
+			}
+		}
+		return err
+	}
+	for _, r := range renders {
+		if r.Data.Host.ConfigStatus != "ok" {
+			_ = s.repo.UpdateConfigStatus(note, r.Data.Host.ID, "ok", "")
+		}
+	}
+	return refused
 }
 
 // RegenerateConfigsForAccessList regenerates nginx configs for all proxy hosts
@@ -192,23 +231,64 @@ func (s *ProxyHostService) GetHostIDsByAccessList(ctx context.Context, accessLis
 
 // RegenerateConfigsForHostIDs regenerates nginx configs for the specified
 // hosts (e.g. after an access list they referenced was deleted).
+//
+// They are rendered under the nginx lock, as the database has them then: with
+// many hosts, one rendered before somebody else's change would otherwise be
+// written after it.
 func (s *ProxyHostService) RegenerateConfigsForHostIDs(ctx context.Context, hostIDs []string) error {
-	var renders []nginx.HostConfigRender
-	for _, hostID := range hostIDs {
-		host, err := s.repo.GetByID(ctx, hostID)
-		if err != nil {
-			return fmt.Errorf("failed to get proxy host %s: %w", hostID, err)
+	var failed error
+	err := s.nginx.RegenerateConfigsAtomicFunc(ctx, func(ctx context.Context) []nginx.HostConfigRender {
+		var renders []nginx.HostConfigRender
+		for _, hostID := range hostIDs {
+			host, err := s.repo.GetByID(ctx, hostID)
+			if err != nil {
+				failed = fmt.Errorf("failed to get proxy host %s: %w", hostID, err)
+				return nil
+			}
+			if host == nil || !host.Enabled {
+				continue
+			}
+			render, err := s.buildHostRender(ctx, host)
+			if err != nil {
+				failed = err
+				return nil
+			}
+			renders = append(renders, render)
 		}
-		if host == nil || !host.Enabled {
+		return renders
+	}, true)
+	if failed != nil {
+		return failed
+	}
+	return err
+}
+
+// RegenerateConfigsForWAF writes the ModSecurity file of every enabled host that
+// runs the WAF, with its own settings or those of the global default, and
+// reloads once: a rule was switched off or on, for all of them or for the hosts
+// given.
+func (s *ProxyHostService) RegenerateConfigsForWAF(ctx context.Context, hostIDs ...string) error {
+	hosts, err := s.repo.GetAllEnabled(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get proxy hosts: %w", err)
+	}
+	var renders []nginx.HostConfigRender
+	for i := range hosts {
+		if hosts[i].IsStream() || !hosts[i].WAFEnabled && !hosts[i].WAFUseGlobal {
 			continue
 		}
-		render, err := s.buildHostRender(ctx, host)
+		if len(hostIDs) > 0 && !slices.Contains(hostIDs, hosts[i].ID) {
+			continue
+		}
+		render, err := s.buildHostRender(ctx, &hosts[i])
 		if err != nil {
 			return err
 		}
-		renders = append(renders, render)
+		if render.Data.Host.WAFEnabled {
+			render.WAFOnly = true
+			renders = append(renders, render)
+		}
 	}
-
 	return s.nginx.RegenerateConfigsAtomic(ctx, renders, true)
 }
 
@@ -254,6 +334,22 @@ func (s *ProxyHostService) SyncAllConfigs(ctx context.Context) error {
 	return nil
 }
 
+// WarnAboutAdvancedConfigs names the hosts whose Advanced Config an older
+// version saved and this one would refuse, so that it does not come as a
+// surprise when the host is saved the next time. The config keeps running.
+func (s *ProxyHostService) WarnAboutAdvancedConfigs(ctx context.Context) {
+	hosts, err := s.repo.GetAllEnabled(ctx)
+	if err != nil {
+		log.Printf("[Startup] Warning: could not check the hosts' Advanced Configs: %v", err)
+		return
+	}
+	for _, h := range hosts {
+		if err := model.ValidateAdvancedConfig(h.AdvancedConfig); err != nil {
+			log.Printf("[WARN] Host %s: %v. It keeps running, but the host cannot be saved until this is taken out.", strings.Join(h.DomainNames, ", "), err)
+		}
+	}
+}
+
 func (s *ProxyHostService) SyncAllConfigsWithDetails(ctx context.Context) (*SyncAllResult, error) {
 	result := &SyncAllResult{
 		Hosts: []SyncHostResult{},
@@ -282,21 +378,15 @@ func (s *ProxyHostService) SyncAllConfigsWithDetails(ctx context.Context) (*Sync
 			result.Hosts = append(result.Hosts, hostResult)
 			continue
 		}
-		if err := s.nginx.GenerateConfigFull(ctx, configData); err != nil {
-			hostResult.Success = false
-			hostResult.Error = fmt.Sprintf("failed to generate config: %v", err)
-			result.FailedCount++
-			result.Hosts = append(result.Hosts, hostResult)
-			continue
-		}
-
 		// Generate the per-host modsec WAF config based on the RESOLVED host
 		// (configData.Host), not the stored `host`. A host that inherits an enabled
 		// global WAF default (#198) has host.WAFEnabled=false but resolves to
-		// WAFEnabled=true; GenerateConfigFull already emitted its
+		// WAFEnabled=true; GenerateConfigFull emits its
 		// modsecurity_rules_file reference from the resolved host, so the modsec
 		// file must be written here too or `nginx -t` fails on the missing file
-		// (#202).
+		// (#202). It is written first: another change tests the files at the
+		// same time, and a config that names a file which is not there yet
+		// would take this host out of service.
 		if configData.Host.WAFEnabled && !configData.Host.IsStream() {
 			mergedExclusions, err := s.getMergedWAFExclusions(ctx, host.ID)
 			if err != nil {
@@ -306,7 +396,7 @@ func (s *ProxyHostService) SyncAllConfigsWithDetails(ctx context.Context) (*Sync
 				result.Hosts = append(result.Hosts, hostResult)
 				continue
 			}
-			allowedIPs := s.getPriorityAllowIPs(ctx, host.ID)
+			allowedIPs := priorityAllowIPs(configData)
 			if err := s.nginx.GenerateHostWAFConfig(ctx, configData.Host, mergedExclusions, allowedIPs); err != nil {
 				hostResult.Success = false
 				hostResult.Error = fmt.Sprintf("failed to generate WAF config: %v", err)
@@ -314,6 +404,14 @@ func (s *ProxyHostService) SyncAllConfigsWithDetails(ctx context.Context) (*Sync
 				result.Hosts = append(result.Hosts, hostResult)
 				continue
 			}
+		}
+
+		if err := s.nginx.GenerateConfigFull(ctx, configData); err != nil {
+			hostResult.Success = false
+			hostResult.Error = fmt.Sprintf("failed to generate config: %v", err)
+			result.FailedCount++
+			result.Hosts = append(result.Hosts, hostResult)
+			continue
 		}
 
 		result.SuccessCount++
@@ -391,6 +489,53 @@ func (s *ProxyHostService) updateConfigStatuses(ctx context.Context, result *Syn
 	}
 }
 
+// hostIDsInheritingCloudProviders returns the enabled hosts that block the
+// given providers (any provider when the list is empty) through the global
+// default. Their own rows name no provider, so the lookup by row misses them.
+func (s *ProxyHostService) hostIDsInheritingCloudProviders(ctx context.Context, providers []string) ([]string, error) {
+	if s.globalCloudRepo == nil {
+		return nil, nil
+	}
+	global, err := s.globalCloudRepo.GetGlobal(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the global cloud provider settings: %w", err)
+	}
+	if global == nil || !sharesString(global.BlockedProviders, providers) {
+		return nil, nil
+	}
+	hosts, err := s.repo.GetAllEnabled(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list proxy hosts: %w", err)
+	}
+	var ids []string
+	for i := range hosts {
+		settings, err := s.cloudProviderRepo.GetCloudProviderBlockingSettings(ctx, hosts[i].ID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get cloud provider settings of host %s: %w", hosts[i].ID, err)
+		}
+		if sharesString(resolveCloudProviders(global, settings).BlockedProviders, providers) {
+			ids = append(ids, hosts[i].ID)
+		}
+	}
+	return ids, nil
+}
+
+// sharesString reports whether have holds one of want, or anything at all when
+// want is empty.
+func sharesString(have, want []string) bool {
+	if len(want) == 0 {
+		return len(have) > 0
+	}
+	for _, w := range want {
+		for _, h := range have {
+			if h == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // RegenerateConfigsForCloudProviders regenerates nginx configs for proxy hosts
 // that have cloud provider blocking enabled for the specified providers
 // If updatedProviders is nil or empty, regenerates for all hosts with any cloud provider blocking
@@ -400,6 +545,12 @@ func (s *ProxyHostService) RegenerateConfigsForCloudProviders(ctx context.Contex
 	if err != nil {
 		return fmt.Errorf("failed to get proxy hosts with cloud provider blocking: %w", err)
 	}
+
+	inheriting, err := s.hostIDsInheritingCloudProviders(ctx, updatedProviders)
+	if err != nil {
+		return err
+	}
+	hostIDs = unionStrings(hostIDs, inheriting)
 
 	if len(hostIDs) == 0 {
 		log.Println("[CloudProvider] No proxy hosts with cloud provider blocking found")

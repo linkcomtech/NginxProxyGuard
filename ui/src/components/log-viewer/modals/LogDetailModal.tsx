@@ -25,6 +25,7 @@ import { StreamLogBody } from './StreamLogBody';
 import { LogRawBlock, ErrorMessageBlock, ViewAccessLogButton } from './LogRawBlock';
 import { RequestURIBlock } from './RequestURIBlock';
 import { LogTypeBadge } from '../badges';
+import { requestPath } from '../utils';
 import { ModalShell } from '../../common/ModalShell';
 import { Button, IconBan, ModalBody, ModalHeader, Notice, Section } from '../../ui';
 
@@ -42,13 +43,24 @@ function ResultNotice({ result }: { result: Result }) {
 
 const noop = () => {};
 
+/** Asked for the form, so it opens on it and not on the top of the event. */
+const showForm = (el: HTMLDivElement | null) => el?.scrollIntoView({ block: 'start' });
+
+/** The path of the request: the whole host is the widest choice, so it is left to the operator. */
+function requestScope(log: Log): { scope: 'host' | 'uri'; value: string } {
+  const path = log.request_uri?.split('?')[0] ?? '/';
+  return path === '/' ? { scope: 'host', value: '' } : { scope: 'uri', value: path };
+}
+
 interface LogDetailModalProps {
   log: Log;
   onClose: () => void;
   onRuleDisabled?: () => void;
+  /** Opens on the form that excepts the WAF rule. */
+  startWithException?: boolean;
 }
 
-export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailModalProps) {
+export function LogDetailModal({ log: row, onClose, onRuleDisabled, startWithException = false }: LogDetailModalProps) {
   const { t } = useTranslation('logs');
   const queryClient = useQueryClient();
   const titleId = useId();
@@ -71,13 +83,12 @@ export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailM
   const { bans, known: bansKnown, checked: bansChecked } = useActiveBans(log.client_ip);
   const [showRelatedLogs, setShowRelatedLogs] = useState(false);
   const [disableReason, setDisableReason] = useState('');
-  // Scope of a per-host rule exclusion (#231). Defaults to host so the
-  // existing behaviour is what an operator gets without touching it.
-  const [ruleScope, setRuleScope] = useState<'host' | 'uri' | 'param'>('host');
-  const [scopeValue, setScopeValue] = useState('');
+  // Scope of a per-host rule exclusion (#231).
+  const [ruleScope, setRuleScope] = useState<'host' | 'uri' | 'param'>(requestScope(row).scope);
+  const [scopeValue, setScopeValue] = useState(requestScope(row).value);
   // Rules picked from the event's full contributing list (#306).
   const [selectedRules, setSelectedRules] = useState<number[]>([]);
-  const [showDisableForm, setShowDisableForm] = useState(false);
+  const [showDisableForm, setShowDisableForm] = useState(startWithException && !!row.rule_id && canWaf);
   const [isGlobalDisable, setIsGlobalDisable] = useState(!log.host);
   const [showBanForm, setShowBanForm] = useState(false);
   const [banReason, setBanReason] = useState('');
@@ -119,7 +130,7 @@ export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailM
       }
       const banData: { ip_address: string; reason?: string; ban_time?: number; proxy_host_id?: string } = {
         ip_address: log.client_ip,
-        reason: banReason || `Banned from log viewer - ${log.request_uri || 'N/A'}`,
+        reason: banReason || t('banIP.defaultReason', { path: log.request_uri || '-' }),
         ban_time: banDuration,
       };
       // Only add proxy_host_id if it's a per-host ban (not global)
@@ -133,7 +144,7 @@ export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailM
       setBanResult({
         tone: 'success',
         text: isGlobalBan
-          ? t('banIP.successGlobal', { ip: log.client_ip, defaultValue: '{{ip}}가 전역 차단되었습니다.' })
+          ? t('banIP.successGlobal', { ip: log.client_ip })
           : t('banIP.success', { ip: log.client_ip }),
       });
       setShowBanForm(false);
@@ -155,9 +166,9 @@ export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailM
         throw new Error('Missing URI');
       }
       return addURIBlockRule(proxyHostId, {
-        pattern: log.request_uri,
+        pattern: requestPath(log),
         match_type: uriMatchType,
-        description: uriDescription || `Blocked from log viewer`,
+        description: uriDescription || t('blockURI.defaultDescription'),
         enabled: true,
       });
     },
@@ -240,7 +251,7 @@ export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailM
       // the scope toggles stay clickable while the requests are in flight, and
       // flipping one mid-submit used to report a per-host exclusion as global.
       setRuleResult({ tone: 'success', text: result.global
-        ? t('messages.ruleDisabledGlobal', { ruleId: log.rule_id, defaultValue: '규칙 {{ruleId}}가 전역 비활성화되었습니다.' })
+        ? t('messages.ruleDisabledGlobal', { ruleId: log.rule_id })
         : result.ids.length > 1
           ? t('messages.rulesDisabledMany', { done: result.done, already: result.already, host: log.host })
         // A uri scope of "/" is normalised to host by the API, so report what
@@ -431,6 +442,8 @@ export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailM
                     title={noPermission}
                     onClick={() => {
                       setRuleResult(null);
+                      setRuleScope(requestScope(log).scope);
+                      setScopeValue(requestScope(log).value);
                       setShowDisableForm(true);
                     }}
                   >
@@ -439,22 +452,24 @@ export function LogDetailModal({ log: row, onClose, onRuleDisabled }: LogDetailM
                 </div>
               )}
               {log.rule_id && showDisableForm && (
-                <DisableRuleForm
-                  log={log}
-                  disableReason={disableReason}
-                  setDisableReason={setDisableReason}
-                  isGlobalDisable={isGlobalDisable}
-                  setIsGlobalDisable={setIsGlobalDisable}
-                  ruleScope={ruleScope}
-                  setRuleScope={setRuleScope}
-                  scopeValue={scopeValue}
-                  setScopeValue={setScopeValue}
-                  selectedRules={selectedRules}
-                  setSelectedRules={setSelectedRules}
-                  onSubmit={handleDisableRule}
-                  onCancel={() => setShowDisableForm(false)}
-                  isPending={disableMutation.isPending}
-                />
+                <div ref={startWithException ? showForm : undefined} className="scroll-mt-4">
+                  <DisableRuleForm
+                    log={log}
+                    disableReason={disableReason}
+                    setDisableReason={setDisableReason}
+                    isGlobalDisable={isGlobalDisable}
+                    setIsGlobalDisable={setIsGlobalDisable}
+                    ruleScope={ruleScope}
+                    setRuleScope={setRuleScope}
+                    scopeValue={scopeValue}
+                    setScopeValue={setScopeValue}
+                    selectedRules={selectedRules}
+                    setSelectedRules={setSelectedRules}
+                    onSubmit={handleDisableRule}
+                    onCancel={() => setShowDisableForm(false)}
+                    isPending={disableMutation.isPending}
+                  />
+                </div>
               )}
               <ResultNotice result={ruleResult} />
             </ModsecLogBody>

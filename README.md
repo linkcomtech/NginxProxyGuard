@@ -1,318 +1,106 @@
-<div align="center">
-
 # Nginx Proxy Guard
 
-### Make Your Nginx Smarter & Safer
-
-**English** | [한국어](./README_KO.md)
+English | [한국어](./README_KO.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./NPG_banner_dark.png">
-  <img src="./NPG_banner.png" alt="Nginx Proxy Guard" width="520">
+  <img src="./NPG_banner.png" alt="Nginx Proxy Guard" width="420">
 </picture>
 
-[![Version](https://img.shields.io/github/v/release/svrforum/NginxProxyGuard?style=for-the-badge&color=brightgreen&label=Version)](https://github.com/svrforum/NginxProxyGuard/releases)
-[![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/svrforum/NginxProxyGuard?style=for-the-badge&logo=github&color=gold)](https://github.com/svrforum/NginxProxyGuard/stargazers)
-[![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://hub.docker.com/u/svrforum)
+[![Version](https://img.shields.io/github/v/release/svrforum/NginxProxyGuard?label=version)](https://github.com/svrforum/NginxProxyGuard/releases)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Docker Pulls](https://img.shields.io/docker/pulls/svrforum/nginxproxyguard-api?label=docker%20pulls)](https://hub.docker.com/u/svrforum)
 
-[![Nginx](https://img.shields.io/badge/Nginx-1.30.7-009639?style=for-the-badge&logo=nginx&logoColor=white)](https://nginx.org/)
-[![ModSecurity](https://img.shields.io/badge/ModSecurity-v3.0.15-red?style=for-the-badge)](https://modsecurity.org/)
-[![OWASP CRS](https://img.shields.io/badge/OWASP_CRS-v4.26.0-orange?style=for-the-badge)](https://coreruleset.org/)
-[![HTTP/3](https://img.shields.io/badge/HTTP/3-QUIC-blue?style=for-the-badge)]()
+A reverse proxy built on nginx that you manage in the browser. Use it to put a domain and HTTPS in front of the things you run at home, and to keep attacks out.
 
-<p align="center">
-  <strong>A secure and fast solution to manage proxy hosts, SSL certificates,<br/>and security rules through an intuitive web UI</strong>
-</p>
+When you save, it writes the nginx config, checks it with `nginx -t` and then applies it. If the check fails, the config you had stays.
 
-<p align="center">
-  <a href="https://nginxproxyguard.com">🌐 Website</a> •
-  <a href="https://nginxproxyguard.com/en/docs">📖 Docs</a> •
-  <a href="#-key-features">✨ Features</a> •
-  <a href="#-quick-start">🚀 Quick Start</a> •
-  <a href="#-tech-stack">🛠 Tech Stack</a> •
-  <a href="#-api-documentation">📚 API</a>
-</p>
-
-<p align="center">
-  <em>Love this project? Your sponsorship keeps it going ↓</em><br/>
-  <a href="https://github.com/sponsors/svrforum" target="_blank"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor Nginx Proxy Guard on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/svrforum" target="_blank"><img src="https://img.shields.io/badge/%E2%98%95%20Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"></a>
-</p>
-
----
-
-</div>
-
-## ✨ Key Features
-
-**Robust Security, Easy Management** - Reduced Nginx complexity, maximized security
-
-![Proxy host list](./docs/images/proxy-hosts.en.png)
-
-### 🔒 SSL Automation
-Let's Encrypt integration with automatic renewal. Supports wildcard certificates via DNS-01 challenge. Multiple DNS providers supported: **Cloudflare**, **AWS Route 53**, **DuckDNS**, **Dynu**, **IONOS**, **OVHcloud**.
-
-Route 53 can work without an access key pair: turn on **Use AWS default credentials** in the DNS provider and the AWS default credential chain authenticates — an EC2 instance role, an ECS task role, or `AWS_*` environment variables on the `api` container. The API container runs on a bridge network, so on EC2 the instance metadata service must allow a second hop: IMDSv2 with `HttpPutResponseHopLimit` of 2 (`aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 2`).
-
-### 🤖 Bot Protection
-Block 80+ malicious bots and 50+ AI crawlers automatically. Search engine allowlist ensures legitimate traffic. CAPTCHA challenge mode for suspicious requests.
-
-### 📊 Intuitive Dashboard
-Real-time traffic monitoring, security block logs, certificate status, and server health at a glance.
+[Website](https://nginxproxyguard.com/en) · [Docs](https://nginxproxyguard.com/en/docs) · [Releases](https://github.com/svrforum/NginxProxyGuard/releases) · [Sponsor](https://github.com/sponsors/svrforum)
 
 ![Dashboard](./docs/images/dashboard.en.png)
 
-### 🌍 GeoIP Access Control
-Block or allow traffic by country with interactive world map visualization. MaxMind GeoIP2 integration with auto-update.
+## What it does
 
-### 📝 Log Viewer & Analytics
-Analyze Nginx access/error logs with powerful filtering and exclusion patterns. **TimescaleDB** time-series optimization with automatic compression.
+- Enter a domain and the address of a service, and the site is open. Docker containers can be picked from a list.
+- Gets Let's Encrypt certificates and renews them. If that fails, it says why, and the site stays open over HTTP meanwhile. Wildcard certificates work through Cloudflare, Route 53, DuckDNS, Dynu, IONOS and OVHcloud.
+- Each site has a protection level: Off, Minimal, Normal or Strong. Underneath are ModSecurity and the OWASP CRS. On a new install the WAF only logs. You look at what it would have stopped, then turn blocking on.
+- When somebody cannot get in, the code from the block page or their IP shows which setting stopped them, and you can undo it there.
+- Blocks countries, cloud providers and bots, and limits request rates. Fail2ban is included, and you can subscribe to public blocklists. It can show a CAPTCHA instead of blocking.
+- Restricts access by IP or password, or puts an Authelia or Authentik login in front.
+- Forwards TCP and UDP too, for game servers or MQTT.
+- Stores access logs compressed and searches them by block reason or country.
+- Tells you through Discord, Telegram or a webhook when a site goes down or a renewal fails.
+- Also: DDNS, Cloudflare Tunnel, scheduled backups, accounts with roles, two-factor sign-in, SSO, API tokens.
 
-![WAF events log](./docs/images/waf-events.en.png)
+![What is on for each site](./docs/images/protection.en.png)
 
-### 🛡️ Web Application Firewall
-ModSecurity v3 with OWASP Core Rule Set v4.26. Paranoia Level 1-4, a global WAF default with per-host override, rule exclusions that are global or per host and can be scoped host-wide, to a URI path, or to a single argument, plus exploit blocking rules.
+![Requests that would have been blocked](./docs/images/would-be-blocked.en.png)
 
-![Security tab of the proxy host editor](./docs/images/host-security.en.png)
+Coming from 2.x and missing a menu? See [what moved in v3.0](https://nginxproxyguard.com/en/docs/moving-to-v3).
 
-### ⚡ Rate Limiting
-Protect against DDoS and brute-force attacks with configurable rate limits per IP, URI, or IP+URI combination.
+## Install
 
-### 🔀 Load Balancing & Upstream
-Multiple backend servers with round-robin, least-connections, IP-hash or random distribution, per-server weights and backup servers (`down`, `max_fails`, `fail_timeout` per server via the API). Failed backends are taken out of rotation passively by nginx (`max_fails`/`fail_timeout`); active HTTP health probes are not implemented yet.
-
-### 🔌 TCP/UDP Stream Proxying
-Manage Nginx `stream` reverse proxies from the same UI. Supports TCP and UDP listeners, optional SNI preread routing (TCP only), PROXY protocol in/out, stream timeouts, config testing, and backup/restore. Banned IPs are auto-applied to stream listeners.
-
-**Stream security scope** — `stream` operates at L4 (TCP/UDP), so HTTP-layer protections do **not** apply: ModSecurity (WAF), exploit blocking, bot filter, URI blocking, rate limit, and access lists are HTTP-only. IP-based controls (banned IPs) work at L4 and are auto-injected. fail2ban and GeoIP for stream listeners are tracked as follow-ups.
-
-> Stream sessions are collected into NPG's logs (**Logs → Stream**). nginx writes them to `/etc/nginx/logs/stream_raw.log` (and errors to `/var/log/nginx/stream_error.log`) inside the nginx container.
-
-> `worker_connections` is shared between HTTP and stream listeners. Large numbers of long-lived stream sessions can pressure HTTP capacity — increase `worker_connections` (Settings → Global Settings → "Apply recommended" raises it to 8192) if you run heavy stream workloads.
-
-> `CustomStreamConfig` (Advanced tab) accepts raw nginx `stream` directives and can bind arbitrary ports on any interface. Treat it as an admin-only capability.
-
-### 🔐 Security Headers
-HSTS, X-Frame-Options, X-Content-Type-Options, X-XSS-Protection, Referrer-Policy, and Content-Security-Policy.
-
-### 📋 Access Lists
-IP-based access control lists for whitelisting or blacklisting. Support for CIDR notation.
-Allow rules also accept a domain name (such as a DDNS name): only the addresses it currently resolves to are allowed.
-URI block exceptions, priority allow, rate limit exceptions and the global trusted IPs take domain names too; a domain there never gets past bans or the WAF.
-
-### 💾 Backup & Restore
-Full configuration backup including certificates, settings, and database. Scheduled auto-backup support.
-
-### 🔑 API Token Management
-Create API tokens with granular permissions, IP restrictions, and expiration. Perfect for CI/CD integration.
-
-### 🔄 Redirect Hosts
-HTTP to HTTPS redirects, domain redirects, and custom redirect rules.
-
-### 📜 Audit Logs
-Track all configuration changes with user attribution and timestamps.
-
-### 🔐 Two-Factor Authentication
-Optional 2FA for admin accounts using TOTP (Google Authenticator, Authy, etc.).
-
-### 🌐 HTTP/3 & QUIC
-Modern protocol support for faster, more reliable connections over UDP.
-
-### 🔐 Security Hardening (v2.2.0)
-Strong password policy (10+ chars, complexity requirements). IP/CIDR input validation. Regex ReDoS prevention. Automatic Nginx config rollback on failure.
-
-### 📡 Filter Subscriptions (v2.7.0)
-Subscribe to external IP/CIDR blocklists that automatically sync and integrate with Nginx. Preset blocklists included, auto-refresh scheduling, entry deduplication across subscriptions and banned IPs. Up to 25K entries per list, 100K total.
-
-### 🔮 Post-Quantum TLS (v2.6.0)
-ML-KEM (X25519MLKEM768) hybrid key exchange support for future-proof TLS connections. Configurable via global SSL settings with OpenSSL 3.5 compatibility.
-
-### ⚙️ Proxy Buffering Control (v2.3.2)
-Global proxy request/response buffering settings for fine-tuned performance. Useful for WebSocket, streaming, and large file upload scenarios.
-
-### 🔍 Config Error Diagnostics (v2.4.0)
-Actionable error guides for proxy host configuration failures. Clickable error badges with detailed troubleshooting. Auto-disable broken configs on Nginx startup.
-
-### 🌐 Dynamic DNS (v2.21.0, integrated v2.23.0)
-Built-in DDNS keeps your domains pointed at your home server as your public IP changes (Cloudflare / DuckDNS / Dynu / Infomaniak). Enable per proxy host with one toggle — the host's domains become managed DDNS records that auto-sync on domain changes and are cleaned up when the host is deleted. Bulk-enable existing hosts, and configure the refresh interval from the DDNS settings.
-
-For Infomaniak, first create each hostname under **Dynamic DNS** in the [Infomaniak Manager](https://www.infomaniak.com/en/support/faq/2357/manage-a-dynamic-ip-with-infomaniak-dyndns). Add an **Infomaniak (DynDNS)** provider under **Certificates > DNS Providers** using the dedicated DynDNS username and password (not a Manager login or API token), then select it for a DDNS record or proxy host. This updates existing IPv4/A records only; it does not create or delete remote records, set their TTL, or support DNS-01 certificates. The connection test checks credential format; use DDNS **Sync** to verify the update.
-
-### 🔐 ForwardAuth (v2.27.0)
-Put **Authelia**, **Authentik**, or a custom `auth_request` provider in front of a proxy host, with per-host bypass paths. (A host uses either ForwardAuth or the geo/bot challenge, not both.)
-
-### 👥 Multi-User & Roles (v2.34.0)
-Built-in **Administrator / Operator / Viewer** roles plus custom roles with per-area read/write permissions. Each person gets their own account and 2FA; API tokens can never exceed their owner's role.
-
-### 🪪 SSO / OIDC Login (v2.35.0)
-Sign in through any OpenID Connect provider (Keycloak preset included). Password login always stays available, and just-in-time account creation is fail-closed behind an allowlist.
-
-### ☁️ Cloudflare Tunnel (v2.32.0, managed mode v2.48.0)
-`cloudflared` ships inside the nginx image — paste a tunnel token and your hosts are reachable without port forwarding, still behind the full WAF/GeoIP/ban stack. Managed mode lets NPG maintain the tunnel's catch-all rule for you.
-
-### 🔔 Notifications (v2.36.0)
-Discord, Telegram and generic webhook channels. Each of the ten alerts can be off, immediate, or held for a daily summary that also reports CPU/memory/disk.
-
-### 🌐 Global Security Defaults (v2.31.0)
-Set GeoIP restriction, bot filter, security headers, cloud-provider blocking, rate limit and WAF mode/paranoia once, globally; every host inherits the default or overrides it.
-
-### 🛰️ Trusted Proxies (v2.51.0)
-Running behind Cloudflare or another proxy? Settings → Trusted Proxies (Cloudflare preset or custom CIDRs) tells nginx which hops to trust for the real client IP, so bans, access lists, GeoIP and fail2ban act on the visitor instead of the proxy.
-
-### 🚧 Global Fail2ban Jail (v2.53.0)
-Counts requests that matched **no** proxy host (direct-IP scanners, unknown hostnames answered with 444) — traffic a per-host jail can never see. Ships disabled in Log-Only mode and requires Trusted Proxies to be configured.
-
-Also since June: saved log filter presets (v2.33.0), a per-IP activity view for banned addresses (v2.38.0), an in-app update check (v2.29.0), and WAF rule exclusions scoped to a path or argument (v2.37.0, fully working since v2.54.0).
-
----
-
-## 🛠 Tech Stack
-
-**Solid Tech Stack** - Designed with modern technologies, a microservices architecture
-
-| Technology | Purpose |
-|------------|---------|
-| **Nginx 1.30.7** | High-performance HTTP and stream reverse proxy core with HTTP/3 & QUIC support |
-| **TimescaleDB (PostgreSQL 17)** | Time-series-optimized database with automatic log compression |
-| **Valkey 9** | Redis-compatible high-speed caching and session management (optional — without it the API caches in its own bounded memory) |
-| **Go 1.26 (Echo v4)** | Backend API with efficient resource management and concurrency |
-| **React 19 & TypeScript 6** | Type-safe, component-based modern UI (Vite 8 + Tailwind 4) |
-| **ModSecurity v3.0.15** | Web Application Firewall with OWASP Core Rule Set v4.26.0 |
-| **MaxMind GeoIP2** | Geographic IP database for country-level access control |
-
----
-
-## 🚀 Quick Start
-
-**Get Started in 1 Minute** - Run Nginx Proxy Guard using Docker Compose
-
-### Prerequisites
-
-- Docker 24.0+ and Docker Compose v2
-- A linux/amd64 or linux/arm64 host (Raspberry Pi 4/5 and other ARM64 servers are supported)
-- (Optional) [MaxMind License Key](https://www.maxmind.com/en/geolite2/signup) for GeoIP
-
-### Installation
+You need a Linux server (amd64 or arm64) with Docker 24 or later and Docker Compose v2. A Raspberry Pi 4 or 5 will do. Ports 80, 443 and 81 have to be free.
 
 ```bash
-# 1. Create directory
 mkdir -p ~/nginx-proxy-guard && cd ~/nginx-proxy-guard
-
-# 2. Download files
 wget https://raw.githubusercontent.com/svrforum/nginxproxyguard/main/docker-compose.yml
 wget -O .env https://raw.githubusercontent.com/svrforum/nginxproxyguard/main/env.example
 
-# 3. Auto-generate secure secrets
-sed -i "s/DB_PASSWORD=.*/DB_PASSWORD=$(openssl rand -base64 24)/" .env
+# random values for the database password and the secret
+sed -i "s/DB_PASSWORD=.*/DB_PASSWORD=$(openssl rand -hex 24)/" .env
 sed -i "s/JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env
 
-# 4. Start services
 docker compose up -d
 ```
 
-### Access
+Open `https://your-server:81` and sign in with `admin` / `admin`. Nothing else works until you change the password. The new one needs at least 10 characters, with upper and lower case, a digit and a special character.
 
-| Service | URL |
-|---------|-----|
-| Admin Panel | https://localhost:81 |
-| HTTP Proxy | http://localhost:80 |
-| HTTPS Proxy | https://localhost:443 |
+Do not open port 81 to the internet. Keep it on your own network or behind a VPN.
 
-**Default Login**: `admin` / `admin` (Change immediately after first login!)
+Country blocking needs a [MaxMind license key](https://www.maxmind.com/en/geolite2/signup), which is free. You can enter it in the panel later.
 
-> **Security notes**
-> - Since **v2.24.6** the server blocks every protected API until the default credentials are changed (initial-setup gate), so a freshly-installed instance cannot be hijacked via `admin`/`admin`.
-> - **Do not expose the Admin Panel (port 81) to the internet.** Keep it on your LAN/VPN, or front it with its own proxy host protected by access lists and 2FA.
-> - Found a vulnerability? Please report it privately — see [SECURITY.md](./SECURITY.md).
-
-> **Password Policy (v2.2.0+)**: New passwords must be at least 10 characters with uppercase, lowercase, digit, and special character. Common passwords are blocked.
-
-### Update
+## Update
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-### Reset Admin Password
+The database is upgraded on start. Pulling new images leaves your `docker-compose.yml` as it was, though. For options that live in that file, such as ports and request limits, compare it with [the current one](./docker-compose.yml).
 
-Lost your admin password (or 2FA device)? If you have shell access to the host, recover from the CLI without touching the database directly:
+## Lost password
+
+With shell access to the server you can reset it from the command line.
 
 ```bash
-# Auto-target the sole admin and print a freshly generated random password
+# with a single admin: makes a new password for that account and prints it
 docker compose exec api ./server reset-password
 
-# Pick a specific user
+# pick an account, or choose the password yourself
 docker compose exec api ./server reset-password --username alice
-
-# Set a known password instead of the auto-generated one (≥ 8 chars, ≤ 72 bytes)
 docker compose exec api ./server reset-password --username alice --password 'S3cure-Pwd!'
 
-# Also wipe the user's TOTP secret and disable 2FA
+# lost the two-factor device
 docker compose exec api ./server reset-password --clear-2fa
 ```
 
-Each successful reset:
-- writes a fresh bcrypt `password_hash`
-- clears the user's failed `login_attempts` (lifts any stale per-IP lockout)
-- invalidates every active `auth_session` for that user — they (and any holder of a stolen token) must sign in again
-- records a `Password reset via CLI` entry in `system_logs` (`source=audit`)
+This signs the account out everywhere. Sign in and change the password again under **Account settings**.
 
-Sign in with the printed password and change it immediately from **Account Settings** in the UI.
+## Coming from Nginx Proxy Manager
 
-### Upgrading
+[npm-to-npg](https://github.com/Aerya/npm-to-npg) copies your NPM hosts into NPG. It is written and maintained by somebody else; its README says what it copies and what it skips.
 
-All versions are fully backward compatible. No manual migration needed — database schema upgrades are applied automatically on startup. Just pull the latest image and recreate the containers.
+## API
 
-> **Compose-level options** (port overrides, API/login rate limits, `TRUSTED_PROXY_CIDR`, container log caps, capability drops) only reach installs whose `docker-compose.yml` is refreshed — pulling images alone keeps your old compose file. Compare yours with the current [docker-compose.yml](./docker-compose.yml) after upgrading. See the [latest releases](https://github.com/svrforum/NginxProxyGuard/releases) and [Key Features](#-key-features) for what changed.
+Everything the panel does is available through the REST API. Create a token under **Settings → API tokens** and send it as `Authorization: Bearer ng_...`. The API reference (Swagger) is at `https://your-server:81/api/docs`.
 
-### Coming from Nginx Proxy Manager
-
-[npm-to-npg](https://github.com/Aerya/npm-to-npg) is an interactive script that copies hosts from Nginx Proxy Manager into NPG through both APIs. It is a community tool, maintained in its own repository; its README lists what it copies and what it skips.
-
----
-
-## 📚 API Documentation
-
-Nginx Proxy Guard provides a comprehensive REST API for automation and integration.
-
-### Authentication
-
-All API endpoints require authentication via:
-- **Session token**: `Authorization: Bearer <token>` (the `token` field returned by `POST /api/v1/auth/login`, or by `POST /api/v1/auth/verify-2fa` when 2FA is enabled)
-- **API Token**: `Authorization: Bearer ng_<api_token>` (for automation)
-
-### Key Endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `POST /api/v1/auth/login` | Authenticate and get a session token |
-| `GET /api/v1/proxy-hosts` | List all proxy hosts |
-| `POST /api/v1/proxy-hosts` | Create new proxy host |
-| `GET /api/v1/certificates` | List SSL certificates |
-| `POST /api/v1/certificates` | Request new certificate |
-| `GET /api/v1/waf/rules` | List WAF rules |
-| `POST /api/v1/backups` | Create backup |
-| `GET /api/v1/filter-subscriptions` | List filter subscriptions |
-| `GET /api/v1/dashboard` | Get dashboard stats |
-
-### Swagger UI
-
-The API documentation (Swagger UI) is served at:
-```
-https://localhost:81/api/docs
-```
-The raw OpenAPI 3.0 spec is at `https://localhost:81/api/docs/swagger.yaml`.
-
----
-
-## ⚙️ Environment Variables
+## Environment variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `DB_PASSWORD` | PostgreSQL password | (required) |
-| `JWT_SECRET` | Application secret — set it to a random value (`openssl rand -hex 32`) | placeholder in `docker-compose.yml` (change it) |
+| `JWT_SECRET` | Set it to a random value (`openssl rand -hex 32`) | placeholder in `docker-compose.yml` |
 | `TZ` | Timezone | `UTC` |
 | `DB_USER` | PostgreSQL user | `postgres` |
 | `DB_NAME` | Database name | `nginx_proxy_guard` |
@@ -326,38 +114,16 @@ The raw OpenAPI 3.0 spec is at `https://localhost:81/api/docs/swagger.yaml`.
 | `NPG_LOCAL_CACHE_MAX_MB` | Ceiling of that in-process cache, used whenever Valkey is not connected; unset = 1/32 of the API's memory limit (cgroup, `GOMEMLIMIT` or RAM, whichever is smallest) kept within 4–64 MiB; `0` = off | auto |
 | `TRUSTED_PROXY_CIDR` | Comma-separated CIDRs the API trusts as `X-Forwarded-For` hops; unset = trust loopback/link-local/private ranges | (unset) |
 
----
+## Built with
 
-## 📖 More Information
+nginx 1.30.9, ModSecurity 3.0.19, OWASP CRS 4.26.0, TimescaleDB (PostgreSQL 17) and Valkey 9. The API is written in Go, the panel in React. Valkey is optional.
 
-- **Website**: [nginxproxyguard.com](https://nginxproxyguard.com)
-- **Documentation**: [nginxproxyguard.com/docs](https://nginxproxyguard.com/en/docs)
+## Questions and support
 
----
+Bugs, feature requests and questions all go in the [issues](https://github.com/svrforum/nginxproxyguard/issues). Please do not report security problems in a public issue; see [SECURITY.md](./SECURITY.md).
 
-## ☕ Sponsor
+You can support the project through [GitHub Sponsors](https://github.com/sponsors/svrforum) or [Buy Me a Coffee](https://buymeacoffee.com/svrforum).
 
-If you find Nginx Proxy Guard useful, consider supporting the project! [GitHub Sponsors](https://github.com/sponsors/svrforum) is the best way to help — it goes directly to development with zero platform fees.
+## License
 
-<a href="https://github.com/sponsors/svrforum" target="_blank"><img src="https://img.shields.io/badge/%E2%9D%A4%20Sponsor%20on%20GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub Sponsors" height="50"></a>
-<a href="https://buymeacoffee.com/svrforum" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="50"></a>
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 💬 Support
-
-- [Website](https://nginxproxyguard.com) - Documentation and guides
-- [GitHub Issues](https://github.com/svrforum/nginxproxyguard/issues) - Bug reports and feature requests
-- [Discussions](https://github.com/svrforum/nginxproxyguard/discussions) - Questions and community
-- [GitHub Sponsors](https://github.com/sponsors/svrforum) - Support the project (zero fees)
-- [Buy Me a Coffee](https://buymeacoffee.com/svrforum) - Support the project
-
----
-
-<div align="center">
-  <sub>© 2025-2026 Nginx Proxy Guard. Powerful, secure, and fast Nginx proxy manager & WAF.</sub>
-</div>
+[MIT](LICENSE)

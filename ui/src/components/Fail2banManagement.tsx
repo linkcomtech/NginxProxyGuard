@@ -105,7 +105,7 @@ export function Fail2banManagement() {
         <thead>
           <tr className="whitespace-nowrap">
             <th>
-              <span className="sr-only">{t('status.enabled')}</span>
+              <span className="sr-only">{t('hostList.state')}</span>
             </th>
             <th className="w-full">{t('hostList.title')}</th>
             <th className="hidden @xl:table-cell">{t('settings.maxRetries')}</th>
@@ -116,16 +116,27 @@ export function Fail2banManagement() {
           </tr>
         </thead>
         <tbody>
-          {hosts.map((host) => (
-            <HostFail2banRow
-              key={host.id}
-              host={host}
-              onEdit={(settings) => {
-                setSelectedHost(host);
-                setEditSettings(settings);
-              }}
-            />
-          ))}
+          {hosts.map((host) =>
+            // The log of TCP/UDP connections has no status codes to count.
+            host.proxy_type === 'stream' ? (
+              <tr key={host.id}>
+                <td />
+                <td colSpan={4}>
+                  <span className="block truncate font-medium text-fg">{host.domain_names[0]}</span>
+                  <span className="text-caption text-fg-subtle">{t('hostList.notForStream')}</span>
+                </td>
+              </tr>
+            ) : (
+              <HostFail2banRow
+                key={host.id}
+                host={host}
+                onEdit={(settings) => {
+                  setSelectedHost(host);
+                  setEditSettings(settings);
+                }}
+              />
+            ),
+          )}
         </tbody>
       </DataTable>
     );
@@ -134,7 +145,7 @@ export function Fail2banManagement() {
   return (
     <div className="flex flex-col gap-4">
       <PageHeader
-        title={t('navigation:sidebar.items.fail2ban')}
+        title={t('navigation:autoBans.perHost')}
         description={t('subtitle')}
         actions={
           <Link to="/waf/banned-ips" className={buttonClasses({ variant: 'secondary' })}>
@@ -142,11 +153,6 @@ export function Fail2banManagement() {
           </Link>
         }
       />
-
-      <Notice tone="info">
-        <p className="font-semibold">{t('info.title')}</p>
-        <p className="mt-0.5">{t('info.description')}</p>
-      </Notice>
 
       <Card padding="none" className="flex flex-col gap-2 pt-4 pb-2">
         <div className="px-4">
@@ -243,7 +249,7 @@ function HostFail2banRow({
   const banLabel = (seconds: number | undefined) => {
     if (seconds === undefined) return '-';
     const known = BAN_DURATIONS.find((d) => d.seconds === seconds);
-    return known ? t(`bannedIp.durations.${known.key}`, { ns: 'waf' }) : `${seconds}s`;
+    return known ? t(`bannedIp.durations.${known.key}`, { ns: 'waf' }) : t('settings.seconds', { count: seconds });
   };
 
   const handleEdit = () => {

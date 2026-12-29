@@ -1,4 +1,6 @@
+import i18n from '../i18n'
 import { getToken, clearToken } from './auth'
+import { dropUnsavedChanges } from '../utils/unsavedChanges'
 
 // A 401 means the session died. Reloading hands control to the login screen —
 // but a dashboard fires dozens of parallel queries, so an expired session used
@@ -13,6 +15,7 @@ export function handleSessionExpired(): void {
   clearToken()
   if (hadToken && !sessionExpiryHandled) {
     sessionExpiryHandled = true
+    dropUnsavedChanges()
     window.location.reload()
   }
 }
@@ -51,8 +54,10 @@ export class ApiError extends Error {
    * own row.
    */
   field?: string
+  /** The values in the server's sentence, for a screen that words the code itself. */
+  params?: Record<string, string>
 
-  constructor(message: string, status: number, details?: string, code?: string, id?: string, field?: string) {
+  constructor(message: string, status: number, details?: string, code?: string, id?: string, field?: string, params?: Record<string, string>) {
     super(message)
     this.name = 'ApiError'
     this.status = status
@@ -60,6 +65,7 @@ export class ApiError extends Error {
     this.code = code
     this.id = id
     this.field = field
+    this.params = params
   }
 }
 
@@ -80,9 +86,9 @@ export function isNginxReloadRefusal(err: unknown): err is ApiError {
  */
 export async function responseError(response: Response, fallback: string): Promise<ApiError> {
   const body = (await response.json().catch(() => null)) as
-    | { error?: string; details?: string; code?: string; field?: string }
+    | { error?: string; details?: string; code?: string; field?: string; params?: Record<string, string> }
     | null
-  return new ApiError(body?.error || fallback, response.status, body?.details, body?.code, undefined, body?.field)
+  return new ApiError(body?.error || fallback, response.status, body?.details, body?.code, undefined, body?.field, body?.params)
 }
 
 export async function handleResponse<T>(response: Response): Promise<T> {
@@ -94,8 +100,8 @@ export async function handleResponse<T>(response: Response): Promise<T> {
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       throw new ApiError(
         response.status === 504
-          ? 'Request timed out - the server is taking too long to respond'
-          : 'Server temporarily unavailable - please try again',
+          ? i18n.t('common:api.timedOut')
+          : i18n.t('common:api.unavailable'),
         response.status
       )
     }
@@ -106,11 +112,11 @@ export async function handleResponse<T>(response: Response): Promise<T> {
     // an administrator hunting through permissions they already had. (#307)
     if (response.status === 403 && errorData === null) {
       throw new ApiError(
-        'The request was blocked before it reached the server (HTTP 403). A web application firewall or reverse proxy in front of this UI may have rejected it — check its logs.',
+        i18n.t('common:api.blockedBefore'),
         403
       )
     }
-    const message = errorData === null ? 'Unknown error' : errorData.error || `HTTP ${response.status}`
+    const message = errorData === null ? i18n.t('common:api.unknown') : errorData.error || `HTTP ${response.status}`
     const details = errorData?.details
     // 403 now means "your role does not allow this" far more often than anything
     // else, and the server's wording is aimed at API clients ("insufficient
@@ -119,20 +125,20 @@ export async function handleResponse<T>(response: Response): Promise<T> {
     if (response.status === 403) {
       const code = (errorData as { code?: string }).code
       if (code === 'must_change_password') {
-        throw new ApiError('You must change your password before using the application.', 403, details)
+        throw new ApiError(i18n.t('common:api.mustChangePassword'), 403, details)
       }
       if (code === 'initial_setup_required') {
         throw new ApiError(message, 403, details)
       }
       const required = (errorData as { required?: string }).required
       throw new ApiError(
-        'Your role does not allow this action. Ask an administrator to grant it.',
+        i18n.t('common:api.forbidden'),
         403,
-        required ? `Required permission: ${required}` : details
+        required ? i18n.t('common:api.requires', { permission: required }) : details
       )
     }
-    const body = errorData as { code?: string; id?: string; field?: string } | null
-    throw new ApiError(message, response.status, details, body?.code, body?.id, body?.field)
+    const body = errorData as { code?: string; id?: string; field?: string; params?: Record<string, string> } | null
+    throw new ApiError(message, response.status, details, body?.code, body?.id, body?.field, body?.params)
   }
   // Handle empty responses (204 No Content)
   if (response.status === 204) {
@@ -178,12 +184,12 @@ export async function apiDelete(url: string): Promise<void> {
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       throw new ApiError(
         response.status === 504
-          ? 'Request timed out - the server is taking too long to respond'
-          : 'Server temporarily unavailable - please try again',
+          ? i18n.t('common:api.timedOut')
+          : i18n.t('common:api.unavailable'),
         response.status
       )
     }
-    const error = await response.json().catch(() => ({ error: 'Unknown error' }))
+    const error = await response.json().catch(() => ({ error: i18n.t('common:api.unknown') }))
     throw new ApiError(error.error || `HTTP ${response.status}`, response.status, error.details, error.code, undefined, error.field)
   }
 }

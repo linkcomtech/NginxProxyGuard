@@ -7,6 +7,7 @@ import { IPStatsBand } from './IPStatsBand'
 import { BanDurationEditor } from './BanDurationEditor'
 import { DATE_TIME, formatDateTime } from '../../utils/dateTime'
 import { Badge, Button, ErrorBanner, ModalBody, ModalFooter, ModalHeader, ModalShell, Section, Skeleton, type BadgeTone } from '../ui'
+import { OfferedLink } from '../common/OfferedLink'
 
 /** Status code keeps a tone because it is state: 2xx success, 3xx neutral, 4xx warning, 5xx danger. */
 function statusTone(statusCode: number): BadgeTone {
@@ -96,6 +97,12 @@ export function IPLogsModal({ ipAddress, ban, hostName, onClose }: { ipAddress: 
                 <BanDurationEditor banId={ban.id} isPermanent={ban.is_permanent} />
               </Fact>
             </dl>
+            {/* The lookup is for one visitor, not a banned range. */}
+            {!ipAddress?.includes('/') && (
+              <OfferedLink to={`/waf/block-check?${new URLSearchParams({ ...(hostName ? { host: hostName } : {}), ip: ipAddress })}`} className="self-start text-sm">
+                {t('bannedIp.logs.checkBlocks')}
+              </OfferedLink>
+            )}
           </Section>
         )}
 
@@ -123,7 +130,7 @@ export function IPLogsModal({ ipAddress, ban, hostName, onClose }: { ipAddress: 
                 <li key={log.id} className="flex flex-col gap-1.5 py-3 first:pt-0 last:pb-0">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge>{log.log_type === 'modsec' ? 'WAF' : log.log_type?.toUpperCase()}</Badge>
+                      <Badge>{log.log_type === 'modsec' ? 'WAF' : t(log.log_type === 'error' ? 'bannedIp.logs.typeError' : 'bannedIp.logs.typeAccess')}</Badge>
                       {log.status_code && (
                         <Badge tone={statusTone(log.status_code)} className="tabular-nums">
                           {log.status_code}

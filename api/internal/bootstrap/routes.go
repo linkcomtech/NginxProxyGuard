@@ -60,6 +60,7 @@ func RegisterMiddleware(e *echo.Echo, cfg *config.Config) {
 
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
+	e.Use(authMiddleware.KeepWrites)
 
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 		AllowOrigins: resolveCORSOrigins(),
@@ -385,12 +386,19 @@ func registerTokenProtectedRoutes(v1 *echo.Group, c *Container) {
 	registerLogRulesRoutes(v1, c.Handlers.LogRules)
 	registerWAFTestRoutes(v1, c.Handlers.WAFTest)
 	registerWAFRoutes(v1, c.Handlers.WAF)
+	v1.GET("/waf/observations", c.Handlers.WAFObservation.Counts, authMiddleware.RequireAPIPermission(model.PermissionWAFRead))
+	v1.GET("/waf/hosts/:id/observation", c.Handlers.WAFObservation.Host, authMiddleware.RequireAPIPermission(model.PermissionWAFRead))
+	v1.GET("/exceptions", c.Handlers.Exceptions.List, authMiddleware.RequireAPIPermission(model.PermissionWAFRead))
 	registerExploitRuleRoutes(v1, c.Handlers.ExploitBlockRule)
 	registerAccessListRoutes(v1, c.Handlers.AccessList)
 	registerAuthProviderRoutes(v1, c.Handlers.AuthProvider)
 	registerRedirectHostRoutes(v1, c.Handlers.RedirectHost)
 	registerGeoRoutes(v1, c.Handlers.Geo)
 	registerSecurityRoutes(v1, c.Handlers.Security)
+	v1.GET("/dashboard/attention", c.Handlers.HostMonitor.Attention, authMiddleware.RequireAPIPermission(model.PermissionSettingsRead))
+	v1.GET("/proxy-hosts/:proxyHostId/monitor", c.Handlers.HostMonitor.Get, authMiddleware.RequireAPIPermission(model.PermissionProxyRead))
+	v1.PUT("/proxy-hosts/:proxyHostId/monitor", c.Handlers.HostMonitor.Update, authMiddleware.RequireAPIPermission(model.PermissionProxyWrite))
+	v1.GET("/block-check", c.Handlers.BlockCheck.Get, authMiddleware.RequireAPIPermission(model.PermissionWAFRead))
 	registerExceptionDNSRoutes(v1, c.Handlers.ExceptionDNS)
 	registerSettingsRoutes(v1, c.Handlers.Settings)
 	registerTrafficRoutes(v1, c.Handlers.Traffic)
@@ -533,6 +541,9 @@ func registerProxyHostRoutes(v1 *echo.Group, h *handler.ProxyHostHandler) {
 	g.GET("/by-domain/:domain", h.GetByDomain, proxyRead)
 	// Must stay ahead of GET "/:id" or Echo matches "groups" as a host id.
 	g.GET("/groups", h.Groups, proxyRead)
+	g.GET("/protection", h.ProtectionOverview, proxyRead)
+	g.PUT("/protection", h.ChangeProtection, proxyWrite)
+	g.POST("/precheck", h.Precheck, proxyWrite)
 	g.POST("/sync", h.SyncAll, proxyWrite)
 	g.GET("/:id", h.GetByID, proxyRead)
 	g.PUT("/:id", h.Update, proxyWrite)
@@ -540,6 +551,7 @@ func registerProxyHostRoutes(v1 *echo.Group, h *handler.ProxyHostHandler) {
 	g.POST("/:id/regenerate", h.Regenerate, proxyWrite)
 	g.POST("/:id/test", h.TestHost, proxyRead)
 	g.POST("/:id/clone", h.Clone, proxyWrite)
+	g.POST("/:id/https", h.EnableHTTPS, proxyWrite)
 	g.PUT("/:id/favorite", h.ToggleFavorite, proxyWrite)
 }
 
@@ -678,14 +690,15 @@ func registerWAFRoutes(v1 *echo.Group, h *handler.WAFHandler) {
 	g.GET("/hosts/:id/history", echo.WrapHandler(http.HandlerFunc(h.GetPolicyHistory)), wafRead)
 	// Every rule behind one WAF event, not just the one the log row kept (#306).
 	g.GET("/events/:logId/rules", h.GetEventRules, wafRead)
-	g.POST("/hosts/:id/rules/:ruleId/disable", echo.WrapHandler(http.HandlerFunc(h.DisableRule)), wafWrite)
-	g.POST("/rules/disable-by-host", echo.WrapHandler(http.HandlerFunc(h.DisableRuleByHost)), wafWrite)
-	g.DELETE("/hosts/:id/rules/:ruleId/disable", echo.WrapHandler(http.HandlerFunc(h.EnableRule)), wafWrite)
+	g.POST("/hosts/:id/rules/:ruleId/disable", handler.WithUsername(h.DisableRule), wafWrite)
+	g.POST("/hosts/:id/exclusions", handler.WithUsername(h.AddExclusions), wafWrite)
+	g.POST("/rules/disable-by-host", handler.WithUsername(h.DisableRuleByHost), wafWrite)
+	g.DELETE("/hosts/:id/rules/:ruleId/disable", handler.WithUsername(h.EnableRule), wafWrite)
 	g.GET("/global/rules", echo.WrapHandler(http.HandlerFunc(h.GetGlobalRules)), wafRead)
 	g.GET("/global/exclusions", echo.WrapHandler(http.HandlerFunc(h.GetGlobalExclusions)), wafRead)
 	g.GET("/global/history", echo.WrapHandler(http.HandlerFunc(h.GetGlobalPolicyHistory)), wafRead)
 	g.POST("/global/rules/:ruleId/disable", handler.WithUsername(h.DisableGlobalRule), wafWrite)
-	g.DELETE("/global/rules/:ruleId/disable", echo.WrapHandler(http.HandlerFunc(h.EnableGlobalRule)), wafWrite)
+	g.DELETE("/global/rules/:ruleId/disable", handler.WithUsername(h.EnableGlobalRule), wafWrite)
 }
 
 func registerExploitRuleRoutes(v1 *echo.Group, h *handler.ExploitBlockRuleHandler) {
@@ -696,16 +709,16 @@ func registerExploitRuleRoutes(v1 *echo.Group, h *handler.ExploitBlockRuleHandle
 	g := v1.Group("/exploit-rules")
 	g.GET("", echo.WrapHandler(http.HandlerFunc(h.ListRules)), wafRead)
 	g.GET("/:id", echo.WrapHandler(http.HandlerFunc(h.GetRule)), wafRead)
-	g.POST("", echo.WrapHandler(http.HandlerFunc(h.CreateRule)), wafWrite)
-	g.PUT("/:id", echo.WrapHandler(http.HandlerFunc(h.UpdateRule)), wafWrite)
-	g.DELETE("/:id", echo.WrapHandler(http.HandlerFunc(h.DeleteRule)), wafWrite)
-	g.POST("/:id/toggle", echo.WrapHandler(http.HandlerFunc(h.ToggleRule)), wafWrite)
+	g.POST("", handler.WithUsername(h.CreateRule), wafWrite)
+	g.PUT("/:id", handler.WithUsername(h.UpdateRule), wafWrite)
+	g.DELETE("/:id", handler.WithUsername(h.DeleteRule), wafWrite)
+	g.POST("/:id/toggle", handler.WithUsername(h.ToggleRule), wafWrite)
 	g.POST("/:id/global-exclude", handler.WithUsername(h.AddGlobalExclusion), wafWrite)
-	g.DELETE("/:id/global-exclude", echo.WrapHandler(http.HandlerFunc(h.RemoveGlobalExclusion)), wafWrite)
+	g.DELETE("/:id/global-exclude", handler.WithUsername(h.RemoveGlobalExclusion), wafWrite)
 	g.GET("/hosts", echo.WrapHandler(http.HandlerFunc(h.ListHostsWithExploitBlocking)), wafRead)
 	g.GET("/hosts/:hostId/rules", echo.WrapHandler(http.HandlerFunc(h.GetHostRules)), wafRead)
 	g.POST("/hosts/:hostId/rules/:ruleId/exclude", handler.WithUsername(h.AddHostExclusion), wafWrite)
-	g.DELETE("/hosts/:hostId/rules/:ruleId/exclude", echo.WrapHandler(http.HandlerFunc(h.RemoveHostExclusion)), wafWrite)
+	g.DELETE("/hosts/:hostId/rules/:ruleId/exclude", handler.WithUsername(h.RemoveHostExclusion), wafWrite)
 }
 
 func registerAccessListRoutes(v1 *echo.Group, h *handler.AccessListHandler) {
@@ -776,7 +789,6 @@ func registerGeoRoutes(v1 *echo.Group, h *handler.GeoHandler) {
 	// GeoIP filtering is per-proxy-host configuration → proxy scopes (H2).
 	proxyRead := authMiddleware.RequireAPIPermission(model.PermissionProxyRead)
 	proxyWrite := authMiddleware.RequireAPIPermission(model.PermissionProxyWrite)
-	proxyDelete := authMiddleware.RequireAPIPermission(model.PermissionProxyDelete)
 	settingsRead := authMiddleware.RequireAPIPermission(model.PermissionSettingsRead)
 	settingsWrite := authMiddleware.RequireAPIPermission(model.PermissionSettingsWrite)
 
@@ -786,7 +798,9 @@ func registerGeoRoutes(v1 *echo.Group, h *handler.GeoHandler) {
 	v1.GET("/proxy-hosts/:id/geo", h.GetByProxyHost, proxyRead)
 	v1.POST("/proxy-hosts/:id/geo", h.SetForProxyHost, proxyWrite)
 	v1.PUT("/proxy-hosts/:id/geo", h.UpdateForProxyHost, proxyWrite)
-	v1.DELETE("/proxy-hosts/:id/geo", h.DeleteForProxyHost, proxyDelete)
+	v1.DELETE("/proxy-hosts/:id/geo", h.DeleteForProxyHost, proxyWrite)
+	v1.POST("/proxy-hosts/:id/priority-addresses", h.AddPriorityAddress, proxyWrite)
+	v1.DELETE("/proxy-hosts/:id/priority-addresses", h.RemovePriorityAddress, proxyWrite)
 	v1.GET("/geo/countries", h.GetCountryCodes, proxyRead)
 }
 
@@ -911,7 +925,7 @@ func registerSettingsRoutes(v1 *echo.Group, h *handler.SettingsHandler) {
 	backups.POST("/upload-restore", h.UploadAndRestoreBackup, backupRestore)
 	backups.GET("/stats", h.GetBackupStats, backupRead)
 	backups.GET("/:id", h.GetBackup, backupRead)
-	backups.GET("/:id/download", h.DownloadBackup, backupRead)
+	backups.GET("/:id/download", h.DownloadBackup, backupCreate) // the file holds every stored secret
 	backups.DELETE("/:id", h.DeleteBackup, backupCreate)
 	backups.POST("/:id/restore", h.RestoreBackup, backupRestore)
 }
@@ -945,6 +959,8 @@ func registerSystemSettingsRoutes(v1 *echo.Group, h *handler.SystemSettingsHandl
 	g := v1.Group("/system-settings")
 	g.GET("", h.GetSystemSettings, settingsRead)
 	g.PUT("", h.UpdateSystemSettings, settingsWrite)
+	g.POST("/trusted-addresses", h.AddTrustedAddress, settingsWrite)
+	g.DELETE("/trusted-addresses", h.RemoveTrustedAddress, settingsWrite)
 	g.GET("/geoip/status", h.GetGeoIPStatus, settingsRead)
 	g.POST("/geoip/update", h.UpdateGeoIPDatabases, settingsWrite)
 	g.GET("/geoip/history", h.GetGeoIPHistory, settingsRead)
@@ -994,7 +1010,6 @@ func registerChallengeConfigRoutes(v1 *echo.Group, h *handler.ChallengeHandler) 
 	settingsWrite := authMiddleware.RequireAPIPermission(model.PermissionSettingsWrite)
 	proxyRead := authMiddleware.RequireAPIPermission(model.PermissionProxyRead)
 	proxyWrite := authMiddleware.RequireAPIPermission(model.PermissionProxyWrite)
-	proxyDelete := authMiddleware.RequireAPIPermission(model.PermissionProxyDelete)
 
 	challengeConfig := v1.Group("/challenge-config")
 	challengeConfig.GET("", h.GetGlobalConfig, settingsRead)
@@ -1003,7 +1018,7 @@ func registerChallengeConfigRoutes(v1 *echo.Group, h *handler.ChallengeHandler) 
 
 	v1.GET("/proxy-hosts/:id/challenge", h.GetProxyHostConfig, proxyRead)
 	v1.PUT("/proxy-hosts/:id/challenge", h.UpdateProxyHostConfig, proxyWrite)
-	v1.DELETE("/proxy-hosts/:id/challenge", h.DeleteProxyHostConfig, proxyDelete)
+	v1.DELETE("/proxy-hosts/:id/challenge", h.DeleteProxyHostConfig, proxyWrite)
 }
 
 func registerCloudProviderRoutes(v1 *echo.Group, h *handler.CloudProviderHandler) {
@@ -1125,6 +1140,19 @@ func registerTestRoutes(v1 *echo.Group, c *Container) {
 					"error":  handler.SafeErrorMessage(err),
 				})
 			}
+			if !result.Success && model.NormalizeStreamProtocol(host.StreamProtocol) == model.StreamProtocolTCP &&
+				probeUpstreamFromNginx(host.ForwardHost) &&
+				probeStreamViaNginx(ec.Request().Context(), c.Config.NginxContainer,
+					model.NormalizeForwardHost(host.ForwardHost), strconv.Itoa(host.ForwardPort)) {
+				// The same retry HTTP hosts get: a private or IPv6 backend can
+				// sit on a docker network only nginx, in host network mode,
+				// reaches. (#440)
+				return ec.JSON(http.StatusOK, map[string]interface{}{
+					"status":   config.StatusOK,
+					"host":     host,
+					"upstream": result.Domain,
+				})
+			}
 			status := config.StatusOK
 			if !result.Success {
 				status = config.StatusError
@@ -1223,6 +1251,20 @@ func forwardHostIsLoopback(forwardHost string) bool {
 	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
+// backendProbe asks a backend for its start page the way nginx will reach it: a
+// name is looked up by nginx, which may know fewer names than this container.
+func backendProbe(nginxContainer string) handler.BackendProbe {
+	return func(ctx context.Context, scheme, host string, port int) int {
+		url := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, strconv.Itoa(port)))
+		if net.ParseIP(host) != nil && !forwardHostIsLoopback(host) {
+			if code := requestUpstream(ctx, url, ""); code > 0 {
+				return code
+			}
+		}
+		return probeUpstreamViaNginx(ctx, nginxContainer, url)
+	}
+}
+
 // probeUpstreamViaNginx requests the upstream from inside the nginx container,
 // which dials it the way proxy_pass does. It returns the status code, or 0
 // when nothing answered.
@@ -1245,7 +1287,7 @@ func probeStreamViaNginx(ctx context.Context, container, forwardHost, port strin
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return exec.CommandContext(probeCtx, "docker", "exec", container,
-		"nc", "-z", "-w", "3", forwardHost, port).Run() == nil
+		"nc", "-z", "-w", "3", "--", forwardHost, port).Run() == nil
 }
 
 // registerMaintenanceRoutes: maintenance mode (#419), a host's switch and own

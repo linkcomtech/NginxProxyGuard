@@ -6,6 +6,8 @@ import { usePermissions } from '../../hooks/usePermissions'
 import { ResultNotice } from './ResultNotice'
 import { useActionResult } from './useActionResult'
 import { Button, Card, ErrorBanner, Field, Notice, PageHeader, Section, Select, Skeleton, Textarea, useConfirm } from '../ui'
+import { UnsavedGuard } from '../shell/UnsavedGuard'
+import { errorWords } from '../../utils/errorWords'
 
 const REAL_IP_HEADERS = ['X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP', 'True-Client-IP']
 
@@ -26,7 +28,7 @@ export default function TrustedProxySettings() {
   const [result, setResult, clearResult] = useActionResult()
 
   const { data: settings, isLoading, error: loadError, refetch } = useQuery({
-    queryKey: ['system-settings'],
+    queryKey: ['systemSettings'],
     queryFn: getSystemSettings,
   })
 
@@ -51,10 +53,12 @@ export default function TrustedProxySettings() {
     onMutate: clearResult,
     onSuccess: () => {
       setResult({ type: 'success', text: t('trustedProxies.savedApplying') })
-      queryClient.invalidateQueries({ queryKey: ['system-settings'] })
+      queryClient.invalidateQueries({ queryKey: ['systemSettings'] })
     },
-    onError: (e: unknown) =>
-      setResult({ type: 'error', text: t('trustedProxies.saveFailed', { error: e instanceof Error ? e.message : String(e) }) }),
+    onError: (e: unknown) => {
+      const words = errorWords(e)
+      setResult({ type: 'error', text: t('trustedProxies.saveFailed', { error: t(`trustedProxies.errors.${words.code}`, words) }) })
+    },
   })
 
   const dirty =
@@ -169,6 +173,7 @@ export default function TrustedProxySettings() {
 
   return (
     <div className="flex flex-col gap-4">
+      <UnsavedGuard when={dirty && canWrite} />
       <PageHeader
         title={t('navigation:subTabs.settings.trustedProxies')}
         description={t('trustedProxies.summary')}

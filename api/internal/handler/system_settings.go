@@ -2,9 +2,11 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -22,6 +24,11 @@ const (
 )
 
 type SystemSettingsHandler struct {
+	// What a save starts in the background.
+	trustedApply, hostListsApply latestOnly
+	// trustedMu makes changes of the trusted addresses follow one another.
+	trustedMu sync.Mutex
+
 	repo                 *repository.SystemSettingsRepository
 	globalSettingsRepo   *repository.GlobalSettingsRepository
 	historyRepo          *repository.GeoIPHistoryRepository
@@ -126,11 +133,31 @@ func trimInvalidInputPrefix(err error) string {
 	return strings.TrimPrefix(err.Error(), model.ErrInvalidInput.Error()+": ")
 }
 
+// trustedProxiesRefused answers a refused list of proxies in front of NPG with
+// its code and the values in the sentence (model.TrustedProxyListError).
+func trustedProxiesRefused(c echo.Context, err error) error {
+	body := ErrorResponse{Error: trimInvalidInputPrefix(err)}
+	var refused *model.TrustedProxyListError
+	if errors.As(err, &refused) {
+		body.Code, body.Params = refused.Code, refused.Params
+	}
+	return c.JSON(http.StatusBadRequest, body)
+}
+
 func (h *SystemSettingsHandler) UpdateSystemSettings(c echo.Context) error {
 	var req model.UpdateSystemSettingsRequest
 	if err := c.Bind(&req); err != nil {
 		return badRequestError(c, err.Error())
 	}
+	if req.GlobalTrustedIPs != nil || req.GlobalTrustedHostnames != nil {
+		h.trustedMu.Lock()
+		defer h.trustedMu.Unlock()
+	}
+	return h.save(c, &req)
+}
+
+// save checks, stores and applies req, and answers with the stored settings.
+func (h *SystemSettingsHandler) save(c echo.Context, req *model.UpdateSystemSettingsRequest) error {
 	if req.InstanceName != nil {
 		name, err := model.NormalizeInstanceName(*req.InstanceName)
 		if err != nil {
@@ -182,7 +209,7 @@ func (h *SystemSettingsHandler) UpdateSystemSettings(c echo.Context) error {
 	// 9999 files on long-running installs) must never block another save.
 	archiveSwitched := false
 	if rawLogFields {
-		if err := model.ValidateRawLogSettings(&req, cur); err != nil {
+		if err := model.ValidateRawLogSettings(req, cur); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": trimInvalidInputPrefix(err)})
 		}
 		// Switching the archive on needs a directory this install has
@@ -208,7 +235,7 @@ func (h *SystemSettingsHandler) UpdateSystemSettings(c echo.Context) error {
 	// rather than letting the render silently drop it (#278).
 	if req.TrustedProxyCIDRs != nil {
 		if err := model.ValidateTrustedProxyCIDRs(*req.TrustedProxyCIDRs); err != nil {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": trimInvalidInputPrefix(err)})
+			return trustedProxiesRefused(c, err)
 		}
 	}
 	if req.TrustedProxyPreset != nil {
@@ -228,14 +255,14 @@ func (h *SystemSettingsHandler) UpdateSystemSettings(c echo.Context) error {
 
 	// The global trusted list (#320): the IP lines a save changes, the
 	// domain names and their limits.
-	trustedNames, err := h.checkTrustedLists(c.Request().Context(), &req, cur)
+	trustedNames, err := h.checkTrustedLists(c.Request().Context(), req, cur)
 	if err != nil {
 		return trustedListsRefused(c, err)
 	}
 
 	// Domain entry tunables (#320): merged over the stored object and saved
 	// whole; a refused key is named.
-	dnsSave, err := prepareDNSEntrySettings(&req, cur)
+	dnsSave, err := prepareDNSEntrySettings(req, cur)
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": trimInvalidInputPrefix(err)})
 	}
@@ -250,7 +277,7 @@ func (h *SystemSettingsHandler) UpdateSystemSettings(c echo.Context) error {
 		}
 	}
 	req.DirectIPAccessAction = nil
-	settings, err := h.repo.Update(c.Request().Context(), &req)
+	settings, err := h.repo.Update(c.Request().Context(), req)
 	req.DirectIPAccessAction = directIPAction
 	if err != nil {
 		return directInternalError(c, err)
@@ -305,60 +332,17 @@ func (h *SystemSettingsHandler) UpdateSystemSettings(c echo.Context) error {
 	// the hosts include their files only while a name is set.
 	trustedChanged := req.GlobalTrustedIPs != nil || req.GlobalTrustedIPsBypassWAF != nil || req.GlobalTrustedHostnames != nil ||
 		req.TrustedProxyCIDRs != nil || req.TrustedProxyPreset != nil || req.RealIPHeader != nil
-	// The bot lists are rendered into every host config, so a saved list did
-	// nothing until some unrelated sync rewrote them. A trusted-IP change in
-	// the same request already syncs every host.
-	botListsChanged := req.BotListBadBots != nil || req.BotListAIBots != nil ||
-		req.BotListSearchEngines != nil || req.BotListSuspiciousClients != nil
+	// The bot lists and the exploit exceptions of all hosts are rendered into
+	// every host config, so a saved list did nothing until some unrelated sync
+	// rewrote them. A trusted-IP change in the same request already syncs
+	// every host.
+	hostListsChanged := req.BotListBadBots != nil || req.BotListAIBots != nil ||
+		req.BotListSearchEngines != nil || req.BotListSuspiciousClients != nil ||
+		req.GlobalBlockExploitsExceptions != nil
 	if trustedChanged {
-		trusted := service.ResolveTrustedIPConfig(settings)
-		// Trusted proxies live in the same http-level block, so the same
-		// ordered worker applies them (#278).
-		trustedProxies := service.ResolveTrustedProxyConfig(settings)
-		// One ORDERED background worker: nginx.conf first, then per-host
-		// configs, then a single reload via SyncAllConfigs. The previous two
-		// unsynchronized goroutines could interleave their writes/reloads, and
-		// a failure in either left the trusted-IP promise silently unapplied.
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-
-			if h.globalSettingsRepo != nil && h.nginxManager != nil {
-				gs, err := h.globalSettingsRepo.Get(bgCtx)
-				if err != nil {
-					log.Printf("[SystemSettings] ERROR: trusted IPs change NOT fully applied — failed to load global settings for nginx.conf regen: %v (run Sync All to retry)", err)
-					return
-				}
-				if err := h.nginxManager.GenerateMainNginxConfig(bgCtx, gs, trusted, trustedProxies); err != nil {
-					log.Printf("[SystemSettings] ERROR: trusted IPs change NOT fully applied — nginx.conf regeneration failed: %v (run Sync All to retry)", err)
-					return
-				}
-			}
-			if h.proxyHostService != nil {
-				// SyncAllConfigs regenerates every host config and performs the
-				// test+reload, picking up the new nginx.conf at the same time.
-				if err := h.proxyHostService.SyncAllConfigs(bgCtx); err != nil {
-					log.Printf("[SystemSettings] ERROR: trusted IPs change NOT fully applied — host config sync failed: %v (run Sync All to retry)", err)
-					return
-				}
-			} else if h.nginxManager != nil {
-				if err := h.nginxManager.ReloadNginx(bgCtx); err != nil {
-					log.Printf("[SystemSettings] ERROR: trusted IPs change NOT fully applied — nginx reload failed: %v", err)
-					return
-				}
-			}
-			log.Printf("[SystemSettings] Global trusted IPs change applied to nginx.conf and all host configs")
-		}()
-	} else if botListsChanged && h.proxyHostService != nil {
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			if err := h.proxyHostService.SyncAllConfigs(bgCtx); err != nil {
-				log.Printf("[SystemSettings] ERROR: bot list change NOT applied — host config sync failed: %v (run Sync All to retry)", err)
-				return
-			}
-			log.Printf("[SystemSettings] Bot list change applied to all host configs")
-		}()
+		h.trustedApply.run(h.applyTrusted)
+	} else if hostListsChanged && h.proxyHostService != nil {
+		h.hostListsApply.run(h.applyHostLists)
 	}
 
 	// Generate default server config if direct IP access action changed
@@ -375,12 +359,64 @@ func (h *SystemSettingsHandler) UpdateSystemSettings(c echo.Context) error {
 
 	// Audit log
 	auditCtx := service.ContextWithAudit(c.Request().Context(), c)
-	h.audit.LogSettingsUpdate(auditCtx, "시스템 설정", systemSettingsAuditDetails(&req, cur))
+	h.audit.LogSettingsUpdate(auditCtx, "시스템 설정", systemSettingsAuditDetails(req, cur))
 
 	return c.JSON(http.StatusOK, settings.ToResponse())
 }
 
+// applyTrusted brings the trusted addresses and the proxies in front of NPG as
+// they are stored now into nginx: nginx.conf first, then every host, then one
+// reload. Trusted proxies live in the same http-level block (#278).
+func (h *SystemSettingsHandler) applyTrusted() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	failed := func(what string, err error) {
+		log.Printf("[SystemSettings] ERROR: trusted IPs change NOT fully applied — %s: %v (press \"Apply everything again\" to retry)", what, err)
+	}
 
+	if h.globalSettingsRepo != nil && h.nginxManager != nil {
+		settings, err := h.repo.Get(ctx)
+		if err != nil {
+			failed("failed to load the system settings", err)
+			return
+		}
+		gs, err := h.globalSettingsRepo.Get(ctx)
+		if err != nil {
+			failed("failed to load global settings for nginx.conf regen", err)
+			return
+		}
+		if err := h.nginxManager.GenerateMainNginxConfig(ctx, gs, service.ResolveTrustedIPConfig(settings), service.ResolveTrustedProxyConfig(settings)); err != nil {
+			failed("nginx.conf regeneration failed", err)
+			return
+		}
+	}
+	if h.proxyHostService != nil {
+		// SyncAllConfigs regenerates every host config and performs the
+		// test+reload, picking up the new nginx.conf at the same time.
+		if err := h.proxyHostService.SyncAllConfigs(ctx); err != nil {
+			failed("host config sync failed", err)
+			return
+		}
+	} else if h.nginxManager != nil {
+		if err := h.nginxManager.ReloadNginx(ctx); err != nil {
+			failed("nginx reload failed", err)
+			return
+		}
+	}
+	log.Printf("[SystemSettings] Global trusted IPs change applied to nginx.conf and all host configs")
+}
+
+// applyHostLists renders every host again with the bot lists and exploit
+// exceptions as they are stored now.
+func (h *SystemSettingsHandler) applyHostLists() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := h.proxyHostService.SyncAllConfigs(ctx); err != nil {
+		log.Printf("[SystemSettings] ERROR: bot list change NOT applied — host config sync failed: %v (press \"Apply everything again\" to retry)", err)
+		return
+	}
+	log.Printf("[SystemSettings] Bot list change applied to all host configs")
+}
 
 // TestACME tests the ACME configuration
 func (h *SystemSettingsHandler) TestACME(c echo.Context) error {
@@ -397,10 +433,7 @@ func (h *SystemSettingsHandler) TestACME(c echo.Context) error {
 		"message":      "ACME configuration is valid",
 	}
 
-	if !settings.ACMEEnabled {
-		result["status"] = config.StatusDisabled
-		result["message"] = "ACME is disabled"
-	} else if settings.ACMEEmail == "" {
+	if settings.ACMEEmail == "" {
 		result["status"] = config.StatusPending
 		result["message"] = "ACME email is not configured. Some certificate authorities require an email."
 	}

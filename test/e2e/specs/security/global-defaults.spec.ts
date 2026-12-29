@@ -44,19 +44,19 @@ test.describe.serial('Global default security + per-host inherit (#198)', () => 
   test('global WAF manager: enabling + setting mode persists (UI → API)', async ({ page }) => {
     await page.goto(ROUTES.wafGlobalWaf);
 
-    // The default's on/off switch; its inner fields then appear.
-    const enableToggle = page.getByRole('switch', { name: 'Global WAF' });
-    await enableToggle.waitFor({ state: 'visible' });
-    await enableToggle.click();
-
-    // Choose the non-default mode (Blocking) to prove the field round-trips.
-    await page.locator('label').filter({ hasText: 'Blocking' }).first().click();
+    // Strong, and blocking rather than only logging, to prove both round-trip.
+    const levels = page.getByRole('radiogroup', { name: 'Attack protection' });
+    await levels.locator('label').filter({ hasText: /^Strong/ }).click();
+    await page.getByRole('radio', { name: 'Block now' }).click();
 
     await page.getByRole('button', { name: 'Save', exact: true }).first().click();
 
-    await expect.poll(async () => (await apiHelper.getGlobalWAF()).enabled).toBe(true);
-    const g = await apiHelper.getGlobalWAF();
-    expect(g.mode).toBe('blocking');
+    // A new install starts with the WAF on, so "enabled" alone does not show
+    // that the save has arrived.
+    await expect.poll(async () => {
+      const g = await apiHelper.getGlobalWAF();
+      return [g.enabled, g.mode, g.paranoia_level];
+    }).toEqual([true, 'blocking', 2]);
   });
 
   // ---------- Per-host INHERIT follows the global WAF default ----------
@@ -90,11 +90,10 @@ test.describe.serial('Global default security + per-host inherit (#198)', () => 
   });
 
   // ---------- Inherit says what the global default is ----------
-  // The host form shows the default's current value under Inherit, with a link
-  // to its page (a new tab, so the open form keeps its input). Reading it
-  // sends nothing: the form only looks at the global default.
-  test('per-host Inherit shows the global WAF default and links to its page', async ({ page }) => {
-    await apiHelper.setGlobalWAF({ enabled: true, mode: 'detection' });
+  // The host form shows the default's current value beside the choice to follow
+  // it. Reading it sends nothing.
+  test('the host form says what the default for all hosts is', async ({ page }) => {
+    await apiHelper.setGlobalWAF({ enabled: true, mode: 'detection', paranoia_level: 1, anomaly_threshold: 5 });
 
     const data = TestDataFactory.createProxyHost();
     await apiHelper.createProxyHost(data);
@@ -103,18 +102,13 @@ test.describe.serial('Global default security + per-host inherit (#198)', () => 
     await listPage.clickHost(data.domain_names[0]);
     const writes: string[] = [];
     page.on('request', (r) => {
-      if (r.method() !== 'GET' && new URL(r.url()).pathname.startsWith('/api/')) writes.push(`${r.method()} ${r.url()}`);
+      // The list behind the form asks a few backends at a time whether they answer.
+      const { pathname } = new URL(r.url());
+      if (r.method() !== 'GET' && pathname.startsWith('/api/') && !pathname.startsWith('/api/v1/test/proxy-host/')) writes.push(`${r.method()} ${r.url()}`);
     });
     await formPage.setWAF('inherit');
 
-    await expect(formPage.wafCard).toContainText('Global default: On (detection mode)');
-    const link = formPage.wafCard.getByRole('link', { name: /Global defaults › WAF/ });
-    await expect(link).toHaveAttribute('href', ROUTES.wafGlobalWaf);
-    await expect(link).toHaveAttribute('target', '_blank');
-
-    // Override hides it: the host's own settings apply then.
-    await formPage.setWAF('override');
-    await expect(formPage.wafCard).not.toContainText('Global default:');
+    await expect(formPage.wafCard).toContainText('The default now: Normal · Log only');
 
     expect(writes).toEqual([]);
     await formPage.cancel();
@@ -163,7 +157,7 @@ test.describe.serial('Global default security + per-host inherit (#198)', () => 
   test('global rate-limit manager: enabling persists (UI → API)', async ({ page }) => {
     await page.goto(ROUTES.wafGlobalRateLimit);
 
-    const enableToggle = page.getByRole('switch', { name: 'Global Rate Limit' });
+    const enableToggle = page.getByRole('switch', { name: 'Rate limit' });
     await enableToggle.waitFor({ state: 'visible' });
     await enableToggle.click();
 

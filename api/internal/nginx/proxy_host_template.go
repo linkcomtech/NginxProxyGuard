@@ -83,10 +83,14 @@ type ProxyHostConfigData struct {
 	GlobalBlockExploitsExceptions string                // Global newline-separated list of exploit exceptions from system settings
 	ExploitBlockRules             []model.ExploitBlockRuleForRender // Dynamic exploit blocking rules + URI exclusions (service layer populates)
 	UseFilterSubscription         bool                    // If true, include shared filter subscription configs (IPs + UAs)
+	FilterSubscriptionSet         string                  // Key of the lists to read when the host leaves out some subscriptions; empty = all of them
 	HasCustomLocationRoot         bool                  // True if AdvancedConfig contains a location / block
+	// Written, if set, is called once the config file has been written.
+	Written func()
 	AdvancedConfigHasLocation     bool                  // True if AdvancedConfig contains any location directive
 	AdvancedConfigDirectives      map[string]bool       // Set of directive names present in AdvancedConfig (e.g. "proxy_connect_timeout")
 	AdvancedConfigServerLevel     string                // Server-level directives extracted from AdvancedConfig (ssl_stapling, etc.)
+	NoLocalFiles                  bool                  // The server's root is a folder that does not exist (GenerateConfigFull)
 	AdvancedConfigLocationLevel   string                // Location-level directives extracted from AdvancedConfig
 	GlobalTrustedIPs              []string              // Global trusted IPs that bypass all security (from system settings)
 	TrustedHostnames              []string              // Global trusted domains (#320): their addresses get the GlobalTrustedIPs bypasses except the ban override, the filter subscription bypass and the WAF bypass (exception_list_dns.go)

@@ -153,6 +153,75 @@ func (s *NotificationService) EmitTransition(ctx context.Context, eventKey, subj
 	return s.fanOut(ctx, key, payload)
 }
 
+// Transition is one subject of EmitTransitions.
+type Transition struct {
+	Subject string // the identity the state is kept under
+	Label   string // what a message calls it
+	Detail  string
+	Reason  string
+}
+
+// transitionsPerMessage is how many subjects that changed together still get a
+// message each. A machine with twenty sites that goes down is one event.
+const transitionsPerMessage = 3
+
+// EmitTransitions is EmitTransition for subjects checked together: when many
+// change at once, one message names them all.
+func (s *NotificationService) EmitTransitions(ctx context.Context, eventKey string, failing bool, items []Transition) error {
+	if ok, err := s.available(ctx); !ok {
+		return err
+	}
+	want := stateOK
+	if failing {
+		want = stateFailing
+	}
+	var changed []Transition
+	for _, it := range items {
+		previous, err := s.store.GetState(ctx, eventKey, it.Subject)
+		if err != nil {
+			return err
+		}
+		if previous != want && (failing || previous != "") {
+			changed = append(changed, it)
+		}
+	}
+	if len(changed) <= transitionsPerMessage {
+		for _, it := range changed {
+			if err := s.EmitTransition(ctx, eventKey, it.Subject, failing, it.Detail, map[string]string{"host": it.Label, "reason": it.Reason}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	names := make([]string, len(changed))
+	for i, it := range changed {
+		names[i] = it.Label
+	}
+	key, severity := eventKey, "error"
+	if !failing {
+		key, severity = recoveryKeyFor(eventKey), "resolved"
+	}
+	shown := names
+	if len(shown) > 10 {
+		shown = append(append([]string{}, names[:10]...), "…")
+	}
+	// The message first: when the states cannot be recorded, the next round says
+	// it again instead of never.
+	if key != "" {
+		if err := s.fanOut(ctx, key, s.buildPayload(key, severity, fmt.Sprintf("%s +%d", names[0], len(names)-1), strings.Join(shown, ", "),
+			map[string]string{"count": strconv.Itoa(len(names))})); err != nil {
+			return err
+		}
+	}
+	for _, it := range changed {
+		if err := s.store.SetState(ctx, eventKey, it.Subject, it.Label, want, it.Detail); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ResolveQuietly marks a subject healthy without telling anyone. DiskGuard uses
 // it for a filesystem that is no longer measured (the database moved to
 // another disk): its last state would otherwise sit in the digest's "still
@@ -339,6 +408,8 @@ func recoveryKeyFor(failureKey string) string {
 		return "ddns.recovered"
 	case "disk.space_low":
 		return "disk.space_recovered"
+	case eventHostDown:
+		return eventHostRecovered
 	case "disk.space_critical":
 		// Silent: 91% -> 84% is still "low". The single recovery message comes
 		// from disk.space_low once usage drops below the recover line.

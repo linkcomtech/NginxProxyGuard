@@ -1,19 +1,16 @@
 import { test, expect } from '@playwright/test';
 import { ProxyHostListPage } from '../../pages/proxy-host-list.page';
 import { ProxyHostFormPage } from '../../pages/proxy-host-form.page';
-import { DashboardPage } from '../../pages/dashboard.page';
 import { TestDataFactory } from '../../utils/test-data-factory';
 import { APIHelper } from '../../utils/api-helper';
 import { TIMEOUTS } from '../../fixtures/test-data';
 
 test.describe('Proxy Host Sync', () => {
   let listPage: ProxyHostListPage;
-  let dashboardPage: DashboardPage;
   let apiHelper: APIHelper;
 
   test.beforeEach(async ({ page, request }) => {
     listPage = new ProxyHostListPage(page);
-    dashboardPage = new DashboardPage(page);
     apiHelper = new APIHelper(request);
     await apiHelper.login();
   });
@@ -23,15 +20,15 @@ test.describe('Proxy Host Sync', () => {
   });
 
   test('should show sync all button in header', async ({ page }) => {
-    await dashboardPage.goto();
-    await expect(dashboardPage.syncAllButton).toBeVisible();
+    await listPage.goto();
+    await expect(listPage.syncAllButton).toBeVisible();
   });
 
   test('should trigger sync all from header', async ({ page }) => {
-    await dashboardPage.goto();
+    await listPage.goto();
 
     // Click sync button
-    await dashboardPage.syncAllButton.click();
+    await listPage.syncAllButton.click();
 
     // Should show sync progress modal
     const syncModal = page.locator('[role="dialog"]');
@@ -52,23 +49,23 @@ test.describe('Proxy Host Sync', () => {
     const testData = TestDataFactory.createProxyHost();
     await apiHelper.createProxyHost(testData);
 
-    await dashboardPage.goto();
-    await dashboardPage.syncAllButton.click();
+    await listPage.goto();
+    await listPage.syncAllButton.click();
 
     // Wait for sync to complete
     const syncModal = page.locator('[role="dialog"]');
     await expect(syncModal).toBeVisible();
 
     // Wait for success indicator
-    await page.waitForSelector('text=/success|complete|synced/i', { timeout: TIMEOUTS.veryLong });
+    await page.waitForSelector('text=/has been applied again/i', { timeout: TIMEOUTS.veryLong });
   });
 
   test('should handle sync with no hosts', async ({ page }) => {
     // Cleanup all test hosts first
     await apiHelper.cleanupTestHosts(/.*/);
 
-    await dashboardPage.goto();
-    await dashboardPage.syncAllButton.click();
+    await listPage.goto();
+    await listPage.syncAllButton.click();
 
     // Sync should complete (even if no hosts)
     const syncModal = page.locator('[role="dialog"]');
@@ -81,18 +78,9 @@ test.describe('Proxy Host Sync', () => {
   test('should sync after creating new host', async ({ page }) => {
     // Create a new host via UI
     await listPage.goto();
-    await listPage.clickAddHost();
-
-    const formPage = new ProxyHostFormPage(page);
-    const testDomain = TestDataFactory.generateDomain('sync-after-create');
-
-    await formPage.fillDomain(testDomain);
-    await formPage.fillForwardHost('192.168.1.100');
-    await formPage.fillForwardPort(8080);
-    await formPage.save();
-
-    // Wait for form to close
-    await formPage.expectClosed();
+    const add = await listPage.clickAddHost();
+    await add.add({ domain: TestDataFactory.generateDomain('sync-after-create'), backend: 'http://192.0.2.10:8080' });
+    await add.close();
 
     // Now sync
     await listPage.syncAllButton.click();
@@ -112,8 +100,8 @@ test.describe('Proxy Host Sync', () => {
     await apiHelper.createProxyHost(host1);
     await apiHelper.createProxyHost(host2);
 
-    await dashboardPage.goto();
-    await dashboardPage.syncAllButton.click();
+    await listPage.goto();
+    await listPage.syncAllButton.click();
 
     const syncModal = page.locator('[role="dialog"]');
     await expect(syncModal).toBeVisible();
@@ -130,8 +118,8 @@ test.describe('Proxy Host Sync', () => {
   });
 
   test('should close sync modal', async ({ page }) => {
-    await dashboardPage.goto();
-    await dashboardPage.syncAllButton.click();
+    await listPage.goto();
+    await listPage.syncAllButton.click();
 
     const syncModal = page.locator('[role="dialog"]');
     await expect(syncModal).toBeVisible();

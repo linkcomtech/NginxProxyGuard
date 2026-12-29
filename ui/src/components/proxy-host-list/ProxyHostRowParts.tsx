@@ -4,7 +4,8 @@ import type { TFunction } from 'i18next';
 import type { ProxyHost } from '../../types/proxy-host';
 import type { TabType } from '../proxy-host/types';
 import { formatHostPort } from '../common/hostPort';
-import { Badge, IconExternalLink, IconLock, IconRefresh, cx } from '../ui';
+import { protectionText } from '../protection/protectionText';
+import { Badge, IconExternalLink, IconLock, IconRefresh, IconShield, cx } from '../ui';
 
 // The cells of a host row. ProxyHostRow lays them out; each one owns its own
 // small state (domain and tag "+N" toggles) so a toggle re-renders one cell.
@@ -37,6 +38,11 @@ function destination(host: ProxyHost) {
     : `${host.forward_scheme}://${formatHostPort(host.forward_host, host.forward_port)}`;
 }
 
+/** Visitors can open it over HTTPS: a certificate that is still to come does not count. */
+function hasHTTPS(host: ProxyHost) {
+  return host.ssl_enabled && (!host.https || host.https.state === 'active');
+}
+
 const moreToggle = 'self-start rounded-badge text-caption font-medium text-accent hover:underline';
 
 /** Domains (links that open the site) or, for a stream host, the listener. */
@@ -46,6 +52,7 @@ export function HostNames({ host }: { host: ProxyHost }) {
   const all = host.domain_names ?? [];
   const visible = expanded ? all : all.slice(0, MAX_VISIBLE_DOMAINS);
   const off = !host.enabled;
+  const secure = hasHTTPS(host);
 
   const toggle = all.length > MAX_VISIBLE_DOMAINS && (
     <button type="button" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded} className={moreToggle}>
@@ -79,7 +86,7 @@ export function HostNames({ host }: { host: ProxyHost }) {
       {visible.map((domain, i) => (
         <a
           key={`${i}-${domain}`}
-          href={`${host.ssl_enabled ? 'https' : 'http'}://${domain}`}
+          href={`${secure ? 'https' : 'http'}://${domain}`}
           target="_blank"
           rel="noopener noreferrer"
           title={domain}
@@ -89,7 +96,7 @@ export function HostNames({ host }: { host: ProxyHost }) {
             off ? 'text-fg-subtle' : i === 0 ? 'text-fg' : 'text-fg-muted',
           )}
         >
-          {i === 0 && host.ssl_enabled && (
+          {i === 0 && secure && (
             <IconLock size={15} strokeWidth={2.2} className={off ? 'text-fg-subtle' : 'text-success'} />
           )}
           <span className="min-w-0 truncate">{domain}</span>
@@ -190,36 +197,40 @@ export function Destination({ host, health, onCheckHealth, onTagClick }: Destina
 }
 
 interface Feature {
+  /** Not the label: until the texts are loaded every label is the same empty one. */
+  key: string;
   label: string;
   tab: TabType;
   title: string;
+  /** With the shield: the level of protection, whose name alone says little. */
+  icon?: boolean;
 }
 
-function features(host: ProxyHost, t: TFunction<'proxyHost'>, accessListName?: string): Feature[] {
+function features(host: ProxyHost, t: TFunction<readonly ['proxyHost', 'protection']>, accessListName?: string): Feature[] {
   const hint = t('list.editFeatureHint');
   if (isStreamHost(host)) {
     const list: Feature[] = [
-      { label: 'STREAM', tab: 'basic', title: t('list.editStreamSettings') },
-      { label: (host.stream_protocol || 'tcp').toUpperCase(), tab: 'basic', title: t('list.editStreamProtocol') },
+      { key: 'protocol', label: (host.stream_protocol || 'tcp').toUpperCase(), tab: 'basic', title: t('list.editStreamProtocol') },
     ];
-    if (host.stream_ssl_preread) list.push({ label: 'SNI', tab: 'basic', title: hint });
-    if (host.stream_accept_proxy_protocol || host.stream_send_proxy_protocol) list.push({ label: 'PROXY', tab: 'basic', title: hint });
+    if (host.stream_ssl_preread) list.push({ key: 'sni', label: 'SNI', tab: 'basic', title: hint });
+    if (host.stream_accept_proxy_protocol || host.stream_send_proxy_protocol) list.push({ key: 'proxy', label: 'PROXY', tab: 'basic', title: hint });
     return list;
   }
-  // The WAF badge shows what runs: an inheriting host runs the global
-  // default, whatever its own columns still say (#369).
-  const waf = host.waf_effective ?? { enabled: host.waf_enabled, mode: host.waf_mode };
-  // Blocking and detection-only used to differ only by badge colour; the mode is spelled out.
-  const wafMode = waf.mode === 'blocking' ? t('form.waf.modeBlocking') : t('form.waf.modeDetection');
   const list: Feature[] = [];
-  if (host.ssl_enabled) list.push({ label: `SSL${host.ssl_http2 ? '+H2' : ''}${host.ssl_http3 ? '+H3' : ''}`, tab: 'ssl', title: hint });
-  if (host.ssl_http3) list.push({ label: 'QUIC', tab: 'ssl', title: hint });
-  if (waf.enabled) list.push({ label: `WAF · ${wafMode}`, tab: 'security', title: t('list.editWaf', { mode: wafMode }) });
-  if (host.allow_websocket_upgrade) list.push({ label: 'WS', tab: 'performance', title: hint });
-  if (host.cache_enabled) list.push({ label: 'Cache', tab: 'performance', title: hint });
-  if (host.block_exploits) list.push({ label: 'Exploits', tab: 'security', title: hint });
+  // What nginx runs, not what the columns of the host say: one that follows
+  // the default for all hosts runs that (#369).
+  if (host.protection) {
+    const label = protectionText(t, host.protection);
+    list.push({ key: 'protection', label, tab: 'security', title: t('list.editProtection', { value: label }), icon: true });
+  }
+  if (hasHTTPS(host)) {
+    list.push({ key: 'https', label: `HTTPS${host.ssl_http2 ? '+H2' : ''}${host.ssl_http3 ? '+H3' : ''}`, tab: 'ssl', title: hint });
+  }
+  if (host.allow_websocket_upgrade) list.push({ key: 'websocket', label: 'WebSocket', tab: 'performance', title: hint });
+  if (host.cache_enabled) list.push({ key: 'cache', label: t('form.performance.cache.enabled'), tab: 'performance', title: hint });
   if (host.access_list_id) {
     list.push({
+      key: 'access-list',
       label: t('form.security.accessList'),
       tab: 'security',
       title: accessListName ? t('list.editAccessList', { name: accessListName }) : hint,
@@ -227,6 +238,9 @@ function features(host: ProxyHost, t: TFunction<'proxyHost'>, accessListName?: s
   }
   return list;
 }
+
+// One hue per tab of the form in the colourful theme (themes.css); grey otherwise.
+const tabHue: Partial<Record<TabType, number>> = { basic: 1, upstream: 2, ssl: 3, security: 4, protection: 5, performance: 6, advanced: 1 };
 
 /** Enabled features as grey badges; each opens the form on the tab that sets it. Null when there are none. */
 export function FeatureBadges({
@@ -240,19 +254,21 @@ export function FeatureBadges({
   onEdit: (host: ProxyHost, tab?: TabType) => void;
   className?: string;
 }) {
-  const { t } = useTranslation('proxyHost');
+  const { t } = useTranslation(['proxyHost', 'protection']);
   const list = features(host, t, accessListName);
   if (list.length === 0) return null;
   return (
     <div className={cx('flex min-w-0 flex-wrap gap-1.5', className)}>
       {list.map((f) => (
         <button
-          key={f.label}
+          key={f.key}
           type="button"
           onClick={() => onEdit(host, f.tab)}
           title={f.title}
-          className="inline-flex h-[22px] items-center rounded-badge bg-chip px-2 text-micro whitespace-nowrap text-fg-muted transition-[background-color,color] duration-150 ease-out hover:bg-control-hover hover:text-fg"
+          data-hue={tabHue[f.tab]}
+          className="hue-badge inline-flex h-[22px] items-center rounded-badge bg-chip px-2 text-micro whitespace-nowrap text-fg-muted transition-[background-color,color] duration-150 ease-out hover:bg-control-hover hover:text-fg"
         >
+          {f.icon && <IconShield size={12} className="me-1" />}
           {f.label}
         </button>
       ))}
@@ -285,6 +301,20 @@ export function HostState({ host, onEdit, className }: { host: ProxyHost; onEdit
           <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
           {host.enabled ? t('list.status.active') : t('list.status.disabled')}
         </span>
+      )}
+      {(host.https?.state === 'waiting' || host.https?.state === 'failed') && (
+        <button
+          type="button"
+          onClick={() => onEdit(host, 'ssl')}
+          title={t(`https.${host.https.state}`)}
+          data-https={host.https.state}
+          className={cx(
+            'inline-flex h-[22px] items-center gap-[5px] rounded-badge px-2 text-micro whitespace-nowrap hover:underline',
+            host.https.state === 'failed' ? 'bg-danger-subtle text-danger' : 'bg-chip text-fg-muted',
+          )}
+        >
+          {t(`https.badge.${host.https.state}`)}
+        </button>
       )}
       {host.maintenance_enabled && <Badge tone="warning">{t('list.status.maintenance')}</Badge>}
     </div>

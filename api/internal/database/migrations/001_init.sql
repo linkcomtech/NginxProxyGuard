@@ -2021,6 +2021,11 @@ CREATE TABLE IF NOT EXISTS public.proxy_host_log_rules (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
+CREATE TABLE IF NOT EXISTS public.proxy_host_monitor (
+    proxy_host_id uuid NOT NULL,
+    alerts boolean DEFAULT true NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
 CREATE TABLE IF NOT EXISTS public.proxy_host_maintenance (
     proxy_host_id uuid NOT NULL,
     enabled boolean DEFAULT false NOT NULL,
@@ -2092,6 +2097,8 @@ CREATE TABLE IF NOT EXISTS public.proxy_hosts (
     ddns_provider_id uuid,
     ddns_proxied boolean DEFAULT false NOT NULL,
     waf_use_global boolean DEFAULT false NOT NULL,
+    waf_since timestamp with time zone DEFAULT now() NOT NULL,
+    ssl_force_https_pending boolean DEFAULT false NOT NULL,
     CONSTRAINT chk_waf_anomaly_threshold CHECK (((waf_anomaly_threshold >= 1) AND (waf_anomaly_threshold <= 100))),
     CONSTRAINT chk_waf_paranoia_level CHECK (((waf_paranoia_level >= 1) AND (waf_paranoia_level <= 4)))
 );
@@ -2173,6 +2180,7 @@ CREATE TABLE IF NOT EXISTS public.global_waf (
     anomaly_threshold integer DEFAULT 5,
     created_at timestamp with time zone DEFAULT now(),
     updated_at timestamp with time zone DEFAULT now(),
+    waf_since timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT chk_global_waf_anomaly_threshold CHECK (((anomaly_threshold >= 1) AND (anomaly_threshold <= 100))),
     CONSTRAINT chk_global_waf_paranoia_level CHECK (((paranoia_level >= 1) AND (paranoia_level <= 4)))
 );
@@ -3019,6 +3027,8 @@ ALTER TABLE ONLY public.logs
     ADD CONSTRAINT logs_pkey PRIMARY KEY (id);
 ALTER TABLE ONLY public.proxy_host_log_rules
     ADD CONSTRAINT proxy_host_log_rules_pkey PRIMARY KEY (proxy_host_id);
+ALTER TABLE ONLY public.proxy_host_monitor
+    ADD CONSTRAINT proxy_host_monitor_pkey PRIMARY KEY (proxy_host_id);
 ALTER TABLE ONLY public.proxy_host_maintenance
     ADD CONSTRAINT proxy_host_maintenance_pkey PRIMARY KEY (proxy_host_id);
 ALTER TABLE ONLY public.proxy_hosts
@@ -3655,6 +3665,8 @@ ALTER TABLE ONLY public.proxy_hosts
     ADD CONSTRAINT proxy_hosts_auth_provider_id_fkey FOREIGN KEY (auth_provider_id) REFERENCES public.auth_providers(id) ON DELETE SET NULL;
 ALTER TABLE ONLY public.proxy_host_log_rules
     ADD CONSTRAINT proxy_host_log_rules_proxy_host_id_fkey FOREIGN KEY (proxy_host_id) REFERENCES public.proxy_hosts(id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.proxy_host_monitor
+    ADD CONSTRAINT proxy_host_monitor_proxy_host_id_fkey FOREIGN KEY (proxy_host_id) REFERENCES public.proxy_hosts(id) ON DELETE CASCADE;
 ALTER TABLE ONLY public.proxy_host_maintenance
     ADD CONSTRAINT proxy_host_maintenance_proxy_host_id_fkey FOREIGN KEY (proxy_host_id) REFERENCES public.proxy_hosts(id) ON DELETE CASCADE;
 ALTER TABLE ONLY public.rate_limits
@@ -4515,6 +4527,7 @@ CREATE TABLE IF NOT EXISTS public.global_waf (
     anomaly_threshold integer DEFAULT 5,
     created_at timestamp with time zone DEFAULT now(),
     updated_at timestamp with time zone DEFAULT now(),
+    waf_since timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT chk_global_waf_anomaly_threshold CHECK (((anomaly_threshold >= 1) AND (anomaly_threshold <= 100))),
     CONSTRAINT chk_global_waf_paranoia_level CHECK (((paranoia_level >= 1) AND (paranoia_level <= 4)))
 );
@@ -5071,3 +5084,60 @@ CREATE TABLE IF NOT EXISTS public.maintenance_page (
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_maintenance_page_singleton ON public.maintenance_page USING btree ((true));
+
+-- Host monitor: the hosts whose outages are not watched for.
+CREATE TABLE IF NOT EXISTS public.proxy_host_monitor (
+    proxy_host_id uuid NOT NULL,
+    alerts boolean DEFAULT true NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT proxy_host_monitor_pkey PRIMARY KEY (proxy_host_id),
+    CONSTRAINT proxy_host_monitor_proxy_host_id_fkey FOREIGN KEY (proxy_host_id) REFERENCES public.proxy_hosts(id) ON DELETE CASCADE
+);
+
+-- Since when a site, or the default for all sites, has run its present WAF
+-- settings: a count of what they would have blocked starts there. Written by the
+-- statements that change them, and never backed up: a restored host starts over.
+ALTER TABLE public.proxy_hosts ADD COLUMN IF NOT EXISTS waf_since timestamp with time zone DEFAULT now() NOT NULL;
+ALTER TABLE public.global_waf ADD COLUMN IF NOT EXISTS waf_since timestamp with time zone DEFAULT now() NOT NULL;
+-- migration.go then records 'waf_since_v1' in schema_migrations, on a new install too:
+-- a waf_since no later than that is the time of the upgrade, not of a change.
+
+-- NPG got this host its HTTPS and decides, when the first certificate arrives,
+-- whether visitors are sent from HTTP to it.
+ALTER TABLE public.proxy_hosts ADD COLUMN IF NOT EXISTS ssl_force_https_pending boolean DEFAULT false NOT NULL;
+
+-- A new install checks its sites for attacks from the start, and only writes
+-- down what it finds: "Normal, log only" for every site that follows the
+-- default. Only in this file, which runs once, on an empty database: in
+-- migration.go it would start on every install that has never opened the page.
+-- The restore of a backup without a default takes the row away as long as
+-- nobody has changed it; model.SeededGlobalWAFID is how it is told apart.
+INSERT INTO public.global_waf (id, enabled, mode, paranoia_level, anomaly_threshold)
+VALUES ('6e706700-0000-4000-8000-000000000001', true, 'detection', 1, 5) ON CONFLICT DO NOTHING;
+
+-- Rules about the form of a request that everyday apps on a home server do not
+-- keep: calendars and file sync (WebDAV), git, Android uploads, resumable
+-- uploads. They say nothing about an attack, so a new install starts without
+-- them. The rules page lists them and can switch them on.
+INSERT INTO public.global_waf_rule_exclusions (rule_id, rule_category, rule_description, reason, disabled_by) VALUES
+    ('911100', 'METHOD', 'Method is not allowed by policy',
+     'Off by default: calendars, contacts and file sync (WebDAV) use other methods.', 'system'),
+    ('920420', 'PROTOCOL', 'Request content type is not allowed by policy',
+     'Off by default: git, calendars and file uploads send other content types.', 'system'),
+    ('920450', 'PROTOCOL', 'HTTP header is restricted by policy',
+     'Off by default: WebDAV, resumable uploads and curl send these headers.', 'system'),
+    ('922120', 'MULTIPART', 'Content-Transfer-Encoding was deprecated by rfc7578 in 2015 and should not be used',
+     'Off by default: uploads from Android apps send it.', 'system')
+ON CONFLICT DO NOTHING;
+
+-- Keys of blocklist addresses in names and download errors — DOCUMENTATION ONLY.
+-- Until v3.0.0 a list added without a name had its address as the name, and net/http
+-- quoted the address in filter_subscriptions.last_error, both with the key of a paid or
+-- private list; callers who may only read see them. A fresh install has no such rows.
+-- Executable copy lives in database/migration.go `upgrades`.
+--   UPDATE public.filter_subscriptions
+--      SET name = regexp_replace(split_part(name, '?', 1), '//[^/]*@', '//')
+--    WHERE name = url AND url ~ '(\?|//[^/]*@)';
+--   UPDATE public.filter_subscriptions
+--      SET last_error = regexp_replace(regexp_replace(last_error, '("https?://)[^"/?]*@', '\1', 'g'), '("https?://[^"?]*\?)[^"]*"', '\1[redacted]"', 'g')
+--    WHERE last_error ~ '"https?://[^"]*[?@]';

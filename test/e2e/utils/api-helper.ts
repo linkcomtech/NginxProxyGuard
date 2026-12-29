@@ -1075,12 +1075,15 @@ export class APIHelper {
    * Valid attack_type values: sql_injection, sql_injection_union, xss_script, xss_event,
    * path_traversal, path_traversal_encoded, command_injection, command_injection_pipe,
    * scanner_sqlmap, scanner_nikto, rce_php, protocol_attack
+   *
+   * Aimed at a host of this install by its domain (withAttackTarget). Without
+   * one it goes to an address nobody listens on, which is never "blocked".
    */
-  async testWafPayload(attackType: string, targetUrl?: string): Promise<WafTestResult> {
+  async testWafPayload(attackType: string, domain?: string): Promise<WafTestResult> {
     const response = await this.request.post(API_ENDPOINTS.wafTest, {
       headers: this.getHeaders(),
       data: {
-        target_url: targetUrl || 'http://localhost',
+        ...(domain ? { host_header: domain } : { target_url: 'http://localhost' }),
         attack_type: attackType,
       },
     });
@@ -1169,12 +1172,14 @@ export class APIHelper {
     host?: string;
     limit?: number;
     block_reason?: string;
+    log_type?: string;
   }): Promise<LogRow[]> {
     const qs = new URLSearchParams();
     if (params.host_id) qs.set('proxy_host_id', params.host_id);
     if (params.host) qs.set('host', params.host);
     if (params.limit) qs.set('per_page', params.limit.toString());
     if (params.block_reason) qs.set('block_reason', params.block_reason);
+    if (params.log_type) qs.set('log_type', params.log_type);
     qs.set('sort_by', 'timestamp');
     qs.set('sort_order', 'desc');
     const response = await this.request.get(`${API_ENDPOINTS.logs}?${qs.toString()}`, {

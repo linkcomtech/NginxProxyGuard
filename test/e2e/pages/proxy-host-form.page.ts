@@ -3,12 +3,11 @@ import { TIMEOUTS } from '../fixtures/test-data';
 import { acceptConfirm } from '../utils/confirm-dialog';
 
 /**
- * Proxy Host Form (modal) page object model.
- * The form is a multi-tab wizard inside a .fixed.inset-0 modal overlay
- * (ModalShell). Tabs are role="tab"; switches are role="switch"; options saved
- * with the form are labelled checkboxes; tri-states are labelled radiogroups.
- * In create mode, "Save/Create" only appears on the last tab; other tabs show "Next".
- * In edit mode, "Save" is always visible.
+ * The settings of a host (/proxy-hosts/:id?tab=), a dialog over the host list.
+ * Hosts are added in another, shorter one: AddHostPage.
+ * Tabs are role="tab"; switches are role="switch"; options saved with the form
+ * are labelled checkboxes; three-state choices are labelled radiogroups. Save is
+ * on every tab, checks them all and goes to the first field to fix.
  */
 export class ProxyHostFormPage {
   readonly page: Page;
@@ -43,15 +42,14 @@ export class ProxyHostFormPage {
   readonly certificateSelect: Locator;
 
   // Security tab fields
-  // WAF, GeoIP and Bot Filter are all tri-state (#198): a shared
-  // InheritOverrideControl (Inherit / Override / Disable segmented radio). Each
+  // The WAF and exploit blocking are one choice, the level of attack
+  // protection. Countries and bots each have three states (#198): a shared
+  // InheritOverrideControl (Use default / Custom / Off). Each
   // feature's radiogroup is named after the feature, so the sibling tri-states
   // (identical radio labels) are told apart by name.
   readonly wafGroup: Locator;
   readonly geoipGroup: Locator;
   readonly botFilterGroup: Locator;
-  // WAF mode / paranoia / threshold live in the WAF section (a region named
-  // after it), which only renders its inner fields in the Override state.
   readonly wafCard: Locator;
 
   // Save progress modal
@@ -70,14 +68,14 @@ export class ProxyHostFormPage {
     // Tabs - scoped to the form modal
     const formArea = page.locator('.fixed.inset-0');
     this.basicTab = formArea.getByRole('tab', { name: /basic/i }).first();
-    this.sslTab = formArea.getByRole('tab', { name: /ssl/i }).first();
+    this.sslTab = formArea.getByRole('tab', { name: /https/i }).first();
     this.securityTab = formArea.getByRole('tab', { name: /security/i }).first();
     this.performanceTab = formArea.getByRole('tab', { name: /performance/i }).first();
     this.advancedTab = formArea.getByRole('tab', { name: /advanced/i }).first();
-    this.protectionTab = formArea.getByRole('tab', { name: /protection/i }).first();
+    this.protectionTab = formArea.getByRole('tab', { name: /limits and headers/i }).first();
 
     // Basic tab fields
-    this.domainInput = page.locator('input[placeholder*="domain"], input[placeholder*="example.com"]').first();
+    this.domainInput = formArea.locator('input[id$="-domain-0"]').first();
     this.addDomainButton = page.locator('button').filter({ hasText: /add.*domain/i }).first();
     // Domains are one text box each (no chips); tags have their own chips.
     this.domainChips = formArea.locator('input[id*="-domain-"]');
@@ -85,11 +83,11 @@ export class ProxyHostFormPage {
     this.forwardHostInput = page.locator('input[placeholder*="192.168"], input[placeholder*="container_name"]').first();
     this.forwardPortInput = page.locator('input[placeholder="80"], input[inputmode="numeric"]').first();
     // The host's on/off switch in the dialog header.
-    this.enabledToggle = formArea.getByRole('switch', { name: /^(active|활성)$/i }).first();
+    this.enabledToggle = formArea.getByRole('switch', { name: /^(on|켜짐)$/i }).first();
 
     // SSL tab fields. The SSL switch is named, so it never matches the host's
     // on/off switch in the header.
-    this.sslEnabledToggle = formArea.getByRole('switch', { name: /SSL Enabled|SSL 활성화/ }).first();
+    this.sslEnabledToggle = formArea.getByRole('switch', { name: 'HTTPS', exact: true }).first();
     this.http2Toggle = formArea.getByRole('checkbox', { name: /http\/?2/i }).first();
     this.http3Toggle = formArea.getByRole('checkbox', { name: /http\/?3/i }).first();
     this.forceHttpsToggle = formArea.getByRole('checkbox', { name: /force.*https|redirect/i }).first();
@@ -99,10 +97,10 @@ export class ProxyHostFormPage {
     // Security tab fields: each tri-state radiogroup carries its feature's
     // (English, in e2e) title as its name.
     const groupFor = (title: string): Locator => formArea.getByRole('radiogroup', { name: title, exact: true });
-    this.wafGroup = groupFor('WAF (Web Application Firewall)');
-    this.geoipGroup = groupFor('GeoIP Restriction');
-    this.botFilterGroup = groupFor('Bot Filter');
-    this.wafCard = formArea.getByRole('region', { name: 'WAF (Web Application Firewall)', exact: true });
+    this.wafGroup = groupFor('Attack protection');
+    this.geoipGroup = groupFor('Country restriction');
+    this.botFilterGroup = groupFor('Bot blocking');
+    this.wafCard = formArea.getByRole('region', { name: /^Attack protection/ });
 
     // Save progress modal
     this.saveProgressModal = page.getByRole('dialog').filter({ has: page.locator('ol') }).first();
@@ -123,13 +121,6 @@ export class ProxyHostFormPage {
    */
   get cancelButton(): Locator {
     return this.page.locator('.fixed.inset-0 button').filter({ hasText: /cancel/i }).first();
-  }
-
-  /**
-   * Get the Next button (scoped to modal, for wizard navigation).
-   */
-  get nextButton(): Locator {
-    return this.page.locator('.fixed.inset-0 button').filter({ hasText: /next/i }).first();
   }
 
   /**
@@ -170,19 +161,10 @@ export class ProxyHostFormPage {
   }
 
   /**
-   * Fill domain name(s).
+   * Change the first domain.
    */
   async fillDomain(domain: string): Promise<void> {
-    const domainInput = this.page.locator('input[placeholder*="example.com"], input[placeholder*="domain"]').first();
-    await domainInput.fill(domain);
-
-    // Click add domain button or press Enter
-    const addBtn = this.page.locator('button').filter({ hasText: /add.*domain/i }).first();
-    if (await addBtn.isVisible()) {
-      await addBtn.click();
-    } else {
-      await domainInput.press('Enter');
-    }
+    await this.domainInput.fill(domain);
   }
 
   /**
@@ -203,15 +185,6 @@ export class ProxyHostFormPage {
     if (await portInput.isVisible()) {
       await portInput.clear();
       await portInput.fill(port.toString());
-    } else {
-      // Fallback: find by label
-      const portLabel = this.page.locator('text=Forward Port').first();
-      const container = portLabel.locator('..');
-      const input = container.locator('input').first();
-      if (await input.isVisible()) {
-        await input.clear();
-        await input.fill(port.toString());
-      }
     }
   }
 
@@ -221,24 +194,6 @@ export class ProxyHostFormPage {
   async selectForwardScheme(scheme: 'http' | 'https'): Promise<void> {
     if (await this.forwardSchemeSelect.isVisible()) {
       await this.forwardSchemeSelect.selectOption(scheme);
-    }
-  }
-
-  /**
-   * Fill basic proxy host configuration.
-   */
-  async fillBasicConfig(config: {
-    domain: string;
-    forwardHost: string;
-    forwardPort: number;
-    forwardScheme?: 'http' | 'https';
-  }): Promise<void> {
-    await this.switchTab('basic');
-    await this.fillDomain(config.domain);
-    await this.fillForwardHost(config.forwardHost);
-    await this.fillForwardPort(config.forwardPort);
-    if (config.forwardScheme) {
-      await this.selectForwardScheme(config.forwardScheme);
     }
   }
 
@@ -270,59 +225,47 @@ export class ProxyHostFormPage {
    * matching radio of the shared InheritOverrideControl. No-op if already selected.
    */
   private async setTriState(group: Locator, state: 'inherit' | 'override' | 'disable'): Promise<void> {
-    const name = state === 'inherit' ? 'Inherit' : state === 'override' ? 'Override' : 'Disable';
+    const name = state === 'inherit' ? 'Use default' : state === 'override' ? 'Custom' : 'Off';
     const radio = group.getByRole('radio', { name, exact: true });
     if ((await radio.getAttribute('aria-checked')) !== 'true') {
       await radio.click({ force: true });
     }
   }
 
-  /**
-   * Enable/disable WAF via the tri-state control.
-   *   enable=true  → "Override" (host runs its own WAF, waf_enabled=true)
-   *   enable=false → "Disable"  (WAF off regardless of the global default)
-   * "Inherit" is a third state not exercised by these on/off helpers.
-   */
+  /** Pick a level of attack protection by the start of its name. */
+  async setProtection(level: 'Use the default' | 'Off' | 'Minimal' | 'Normal' | 'Strong'): Promise<void> {
+    await this.switchTab('security');
+    const radio = this.wafGroup.getByRole('radio', { name: new RegExp(`^${level}`) });
+    // The radio is under its card's label; a click on the card is what a person does.
+    if (!(await radio.isChecked())) await radio.locator('..').click();
+    await expect(radio).toBeChecked();
+  }
+
+  /** The WAF on (Normal) or off (Minimal) for this host only. */
   async toggleWAF(enable: boolean): Promise<void> {
-    await this.switchTab('security');
-    await this.setTriState(this.wafGroup, enable ? 'override' : 'disable');
+    await this.setProtection(enable ? 'Normal' : 'Minimal');
   }
 
-  /**
-   * Set the WAF tri-state directly. `inherit` makes the host follow the global
-   * WAF default (#198); `override`/`disable` are the other two states.
-   */
+  /** `inherit` follows the default for all hosts; the other two are toggleWAF. */
   async setWAF(state: 'inherit' | 'override' | 'disable'): Promise<void> {
-    await this.switchTab('security');
-    await this.setTriState(this.wafGroup, state);
+    await this.setProtection(state === 'inherit' ? 'Use the default' : state === 'override' ? 'Normal' : 'Minimal');
   }
 
-  /**
-   * Check if WAF is enabled (i.e. the "Override" state is selected).
-   */
+  /** Whether the WAF of this host is on by its own choice. */
   async isWAFEnabled(): Promise<boolean> {
-    const radio = this.wafGroup.getByRole('radio', { name: 'Override', exact: true });
-    if (await radio.isVisible()) {
-      return (await radio.getAttribute('aria-checked')) === 'true';
-    }
-    return false;
+    return (await this.wafGroup.getByRole('radio', { name: /^(Normal|Strong|Custom)/, checked: true }).count()) > 0;
   }
 
-  /**
-   * Set WAF mode. The mode cards only render in "Override" state, so switch to
-   * Override first, then click the Blocking/Detection label card.
-   */
+  /** Normal, with the WAF blocking or only logging. */
   async setWAFMode(mode: 'blocking' | 'detection'): Promise<void> {
-    await this.switchTab('security');
-    await this.setTriState(this.wafGroup, 'override');
-    const label = mode === 'blocking' ? 'Blocking' : 'Detection';
-    await this.wafCard.locator('label').filter({ hasText: label }).first().click({ force: true });
+    await this.setProtection('Normal');
+    await this.wafCard.getByRole('radio', { name: mode === 'blocking' ? 'Block now' : 'Log only first' }).click();
   }
 
   /**
    * Enable/disable bot filter via the tri-state control.
-   *   enable=true  → "Override" (host runs its own bot filter)
-   *   enable=false → "Disable"
+   *   enable=true  → "Custom" (host runs its own bot filter)
+   *   enable=false → "Off"
    */
   async toggleBotFilter(enable: boolean): Promise<void> {
     await this.switchTab('security');
@@ -337,42 +280,19 @@ export class ProxyHostFormPage {
    */
   async toggleGeoIP(enable: boolean): Promise<void> {
     await this.switchTab('security');
-    const override = this.geoipGroup.getByRole('radio', { name: 'Override', exact: true });
+    const override = this.geoipGroup.getByRole('radio', { name: 'Custom', exact: true });
     if ((await override.count()) === 0) return;
     await this.setTriState(this.geoipGroup, enable ? 'override' : 'disable');
   }
 
   /**
-   * Save the proxy host configuration.
-   * In create mode, navigate to the last tab first (where the Create button appears).
-   * In edit mode, the Save button is always visible.
+   * Save. A form with a field to fix stays open on it; otherwise it closes once
+   * everything is saved and applied.
    */
   async save(): Promise<void> {
-    // The form body is lazy-loaded; wait for the real footer before probing.
-    await this.saveButton.or(this.nextButton).first()
-      .waitFor({ state: 'visible', timeout: TIMEOUTS.medium });
-
-    // If save/create button is not visible, we're in create mode on a non-last tab.
-    // Click "Next" until we reach the last tab where "Create" appears. Next
-    // checks the tab it leaves and stays there with the errors shown, which
-    // is where a save of an incomplete form ends.
-    let attempts = 0;
-    while (!(await this.saveButton.isVisible()) && attempts < 6) {
-      const nextBtn = this.nextButton;
-      if (await nextBtn.isVisible()) {
-        await nextBtn.click();
-        await this.page.waitForTimeout(300);
-        if (await this.modal.locator('[aria-invalid="true"]').count() > 0) return;
-      } else {
-        break;
-      }
-      attempts++;
-    }
-
-    // Now click the save/create button
+    // The form body is lazy-loaded; wait for the real footer before clicking.
+    await this.saveButton.waitFor({ state: 'visible', timeout: TIMEOUTS.medium });
     await this.saveButton.click();
-
-    // Wait for the form modal to close (happens after save progress completes)
     await this.modal.waitFor({ state: 'hidden', timeout: TIMEOUTS.long }).catch(() => null);
   }
 
@@ -424,7 +344,6 @@ export class ProxyHostFormPage {
 
   /**
    * Verify form is displayed correctly.
-   * Note: Save button may not be visible on the first tab in create mode.
    */
   async expectForm(): Promise<void> {
     await expect(this.modal).toBeVisible();
@@ -433,9 +352,7 @@ export class ProxyHostFormPage {
     // the real form mounts. Bare isVisible() probes fire inside that window and
     // are deterministically false, which is why these tests failed every run and
     // were mistaken for a port conflict. Auto-wait for the footer instead.
-    await expect(this.saveButton.or(this.nextButton).first()).toBeVisible({
-      timeout: TIMEOUTS.medium,
-    });
+    await expect(this.saveButton).toBeVisible({ timeout: TIMEOUTS.medium });
   }
 
   /**

@@ -6,6 +6,8 @@ import { getSystemSettings, updateSystemSettings } from '../api/settings';
 import type { UpdateSystemSettingsRequest } from '../types/settings';
 import { usePermissions } from '../hooks/usePermissions';
 import { Badge, Button, Card, ErrorBanner, IconChevronDown, Notice, PageHeader, Skeleton, Textarea, cx } from './ui';
+import { UnsavedGuard } from './shell/UnsavedGuard';
+import { withEdit } from '../utils/withEdit';
 
 type ListId = 'bad' | 'ai' | 'search' | 'suspicious';
 type ListKey = 'bot_list_bad_bots' | 'bot_list_ai_bots' | 'bot_list_search_engines' | 'bot_list_suspicious_clients';
@@ -107,7 +109,7 @@ export default function BotFilterSettings() {
   });
 
   const handleChange = (key: keyof UpdateSystemSettingsRequest, value: string) => {
-    setEditedSettings((prev) => ({ ...prev, [key]: value }));
+    setEditedSettings((prev) => withEdit(prev, settings, key, value));
   };
 
   const handleSave = () => {
@@ -231,6 +233,7 @@ export default function BotFilterSettings() {
       {/* One save, enabled once a list differs from what is stored. */}
       <div className="flex items-center justify-end gap-3">
         {!canWrite && <p className="me-auto text-caption text-fg-subtle">{t('common:noPermission')}</p>}
+        <UnsavedGuard when={hasChanges && canWrite} />
         <Button
           variant="primary"
           onClick={handleSave}

@@ -26,9 +26,12 @@ type Repositories struct {
 	GlobalCloud        *repository.GlobalCloudProvidersRepository
 	GlobalRateLimit    *repository.GlobalRateLimitRepository
 	GlobalWAF          *repository.GlobalWAFRepository
+	Exceptions         *repository.ExceptionRepository
 	RateLimit          *repository.RateLimitRepository
 	IPBanHistory       *repository.IPBanHistoryRepository
 	BannedIPStats      *repository.BannedIPStatsRepository
+	BlockCheck         *repository.BlockCheckRepository
+	HostMonitor        *repository.HostMonitorRepository
 	BotFilter          *repository.BotFilterRepository
 	SecurityHeaders    *repository.SecurityHeadersRepository
 	Upstream           *repository.UpstreamRepository
@@ -78,6 +81,8 @@ func InitRepositories(db *database.DB, redisCache *cache.RedisClient) *Repositor
 		RateLimit:          repository.NewRateLimitRepository(db.DB),
 		IPBanHistory:       repository.NewIPBanHistoryRepository(db.DB),
 		BannedIPStats:      repository.NewBannedIPStatsRepository(db.DB),
+		BlockCheck:         repository.NewBlockCheckRepository(db.DB),
+		HostMonitor:        repository.NewHostMonitorRepository(db.DB),
 		BotFilter:          repository.NewBotFilterRepository(db.DB),
 		GlobalBotFilter:    repository.NewGlobalBotFilterRepository(db.DB),
 		SecurityHeaders:    repository.NewSecurityHeadersRepository(db.DB),
@@ -85,6 +90,7 @@ func InitRepositories(db *database.DB, redisCache *cache.RedisClient) *Repositor
 		GlobalCloud:        repository.NewGlobalCloudProvidersRepository(db.DB),
 		GlobalRateLimit:    repository.NewGlobalRateLimitRepository(db.DB),
 		GlobalWAF:          repository.NewGlobalWAFRepository(db.DB),
+		Exceptions:         repository.NewExceptionRepository(db.DB),
 		Upstream:           repository.NewUpstreamRepository(db.DB),
 		GlobalSettings:     repository.NewGlobalSettingsRepository(db.DB),
 		Dashboard:          repository.NewDashboardRepository(db.DB),

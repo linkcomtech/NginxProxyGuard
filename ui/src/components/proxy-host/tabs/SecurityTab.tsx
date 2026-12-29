@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback, useId } from 'react'
+import { useState, useEffect, useCallback, useId, type ReactNode } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import type { CreateProxyHostRequest } from '../../../types/proxy-host'
-import type { BotFilterState, GeoDataState } from '../types'
+import type { BotFilterState, GeoDataState, UnreadSettings } from '../types'
 import type { CreateFail2banRequest } from '../../../types/security'
-import { WAFSettings } from './security/WAFSettings'
+import type { HostProtection } from '../../../types/protection'
+import { AttackProtection } from './security/AttackProtection'
 import { BotFilterSettings } from './security/BotFilterSettings'
 import { GeoIPSettings } from './security/GeoIPSettings'
 import { PriorityAllowIPs } from './security/PriorityAllowIPs'
@@ -19,11 +20,13 @@ import { usePermissions } from '../../../hooks/usePermissions'
 import { DnsLoginBypassWarning } from '../../common/dns/DnsLoginBypassWarning'
 import { advancedConfigHasAuth } from '../../common/dns/advancedConfigAuth'
 import type { DnsNamesError } from '../../common/dns/dnsListField'
-import { Field, IconChevronRight, Notice, Section, Select, Spinner, Switch } from '../../ui'
-import { OptionCheckbox } from '../OptionCheckbox'
+import { ErrorBanner, Field, IconChevronRight, Notice, Section, Select, Spinner, Switch } from '../../ui'
 
 interface SecurityTabProps {
+  unread: UnreadSettings
   hostId?: string
+  /** What nginx runs for this host now. */
+  protection?: HostProtection
   formData: CreateProxyHostRequest
   setFormData: React.Dispatch<React.SetStateAction<CreateProxyHostRequest>>
   botFilterData: BotFilterState
@@ -63,7 +66,9 @@ interface SecurityTabProps {
 }
 
 export function SecurityTabContent({
+  unread,
   hostId,
+  protection,
   formData,
   setFormData,
   botFilterData,
@@ -174,51 +179,30 @@ export function SecurityTabContent({
 
   return (
     <>
-      {/* Priority Allow IPs - Always visible at the top */}
+      {hostId && <AttackProtection hostId={hostId} now={protection} formData={formData} setFormData={setFormData} />}
+
+      {/* Priority Allow IPs */}
       <CollapsibleSection
         title={t('form.security.priorityAllowIPs.title')}
-        summary={registered > 0 ? t('form.security.priorityAllowIPs.registeredCount', { count: registered }) : t('common:status.off')}
+        summary={unread.geo ? t('common:messages.loadingError') : registered > 0 ? t('form.security.priorityAllowIPs.registeredCount', { count: registered }) : t('common:status.off')}
       >
-        <PriorityAllowIPs
-          allowedIPsInput={allowedIPsInput}
-          setAllowedIPsInput={setAllowedIPsInput}
-          geoData={geoData}
-          setGeoData={setGeoData}
-          domains={{
-            statuses: geoRestriction?.allowed_hostname_status,
-            ignored: geoRestriction?.allowed_ips_ignored,
-            canWrite: can('proxy:write'),
-            // A new host has no saved domain, so nothing to confirm yet.
-            onConfirm: (req) => confirmProxyHostDNS(hostId ?? '', req),
-            onRefetch: () => queryClient.invalidateQueries({ queryKey: ['geoRestriction', hostId] }),
-            errors: priorityAllowErrors,
-          }}
-        />
-      </CollapsibleSection>
-
-      {/* Block Exploits */}
-      <CollapsibleSection
-        title={t('form.security.blockExploits')}
-        summary={formData.block_exploits ? t('common:status.on') : t('common:status.off')}
-      >
-        {/* The section already says "Block Exploits": the box states what it does. */}
-        <OptionCheckbox
-          id={`${fid}-block-exploits`}
-          checked={formData.block_exploits ?? false}
-          onChange={(checked) => setFormData((prev) => ({ ...prev, block_exploits: checked }))}
-          title={t('form.security.blockExploitsDescription')}
-          titleExtra={<HelpTip contentKey="help.security.blockExploits" />}
-        />
-
-        {/* Link to Exploit Rules Management - shown when block_exploits is enabled */}
-        {formData.block_exploits && (
-          <LinkRow
-            to="/waf/exploit-rules"
-            title={t('form.security.exploitRulesManagement', 'Exploit Rules Management')}
-            description={t('form.security.exploitRulesDescription', 'Manage exploit blocking rules and exceptions in the centralized WAF settings.')}
-            action={t('form.security.manageRules', 'Manage Rules')}
+        <Unread retry={unread.geo}>
+          <PriorityAllowIPs
+            allowedIPsInput={allowedIPsInput}
+            setAllowedIPsInput={setAllowedIPsInput}
+            geoData={geoData}
+            setGeoData={setGeoData}
+            domains={{
+              statuses: geoRestriction?.allowed_hostname_status,
+              ignored: geoRestriction?.allowed_ips_ignored,
+              canWrite: can('proxy:write'),
+              // A new host has no saved domain, so nothing to confirm yet.
+              onConfirm: (req) => confirmProxyHostDNS(hostId ?? '', req),
+              onRefetch: () => queryClient.invalidateQueries({ queryKey: ['geoRestriction', hostId] }),
+              errors: priorityAllowErrors,
+            }}
           />
-        )}
+        </Unread>
       </CollapsibleSection>
 
       {/* Fail2ban - Auto IP Ban: applies at once, so a switch */}
@@ -227,19 +211,19 @@ export function SecurityTabContent({
           title={
             <span className="inline-flex items-center gap-2">
               <span className="inline-flex items-center">
-                {t('form.security.fail2ban', 'Fail2ban (Auto IP Ban)')}
+                {t('form.security.fail2ban')}
                 <HelpTip contentKey="help.security.fail2ban" />
               </span>
               {fail2banMutation.isPending && <Spinner size={14} label={t('common:status.saving')} />}
             </span>
           }
-          description={t('form.security.fail2banDescription', 'Automatically ban IPs after repeated failure responses (403 by default).')}
+          description={t('form.security.fail2banDescription')}
           action={
             <Switch
               checked={fail2banEnabled}
               onChange={handleFail2banToggle}
               disabled={fail2banMutation.isPending}
-              aria-label={t('form.security.fail2ban', 'Fail2ban (Auto IP Ban)')}
+              aria-label={t('form.security.fail2ban')}
             />
           }
         >
@@ -252,18 +236,13 @@ export function SecurityTabContent({
           {fail2banEnabled && (
             <LinkRow
               to="/waf/fail2ban"
-              title={t('form.security.fail2banSettings', 'Fail2ban Settings')}
-              description={t('form.security.fail2banSettingsDescription', 'Configure ban time, max retries, and other settings.')}
-              action={t('form.security.configureSettings', 'Configure')}
+              title={t('form.security.fail2banSettings')}
+              description={t('form.security.fail2banSettingsDescription')}
+              action={t('form.security.configureSettings')}
             />
           )}
         </Section>
       )}
-
-      {/* WAF Settings */}
-      <CollapsibleSection title={t('form.waf.title')} summary={modeLabel(wafMode(formData))}>
-        <WAFSettings formData={formData} setFormData={setFormData} />
-      </CollapsibleSection>
 
       {/* Access Control */}
       <CollapsibleSection
@@ -297,7 +276,7 @@ export function SecurityTabContent({
             <option value="">{t('form.security.noAccessList')}</option>
             {availableAccessLists.map((list) => (
               <option key={list.id} value={list.id}>
-                {list.name} ({list.satisfy_any ? 'Any condition' : 'All conditions'})
+                {list.name} ({t(list.satisfy_any ? 'form.security.matchAny' : 'form.security.matchAll')})
               </option>
             ))}
           </Select>
@@ -309,7 +288,7 @@ export function SecurityTabContent({
 
       {/* Auth Provider (ForwardAuth / SSO) */}
       <CollapsibleSection
-        title={t('form.security.authProvider', 'Auth Provider (SSO)')}
+        title={t('form.security.authProvider')}
         summary={canReadAuthProviders ? selectedAuthProvider?.name ?? t('authProvider:list.none') : t('common:noPermission')}
       >
         {!canReadAuthProviders ? (
@@ -333,53 +312,60 @@ export function SecurityTabContent({
       {/* Bot Filter Settings */}
       <CollapsibleSection
         title={t('form.security.botFilter.title')}
-        summary={modeLabel(botFilterData.enabled ? 'override' : botFilterData.disableGlobal ? 'disable' : 'inherit')}
+        summary={unread.botFilter ? t('common:messages.loadingError') : modeLabel(botFilterData.enabled ? 'override' : botFilterData.disableGlobal ? 'disable' : 'inherit')}
       >
-        <BotFilterSettings botFilterData={botFilterData} setBotFilterData={setBotFilterData} />
+        <Unread retry={unread.botFilter}>
+          <BotFilterSettings botFilterData={botFilterData} setBotFilterData={setBotFilterData} />
+        </Unread>
       </CollapsibleSection>
 
       {/* GeoIP Settings */}
       <CollapsibleSection
         title={t('form.security.geoip.title')}
         summary={
-          geoAvailable
+          unread.geo ? t('common:messages.loadingError') : geoAvailable
             ? modeLabel(geoData.enabled ? 'override' : geoData.disableGlobal ? 'disable' : 'inherit')
             : t('form.security.geoip.notAvailable')
         }
       >
-        <GeoIPSettings
-          geoData={geoData}
-          setGeoData={setGeoDataWithLock}
-          geoSearchTerm={geoSearchTerm}
-          setGeoSearchTerm={setGeoSearchTerm}
-          geoipStatus={geoipStatus}
-          countryCodes={countryCodes}
-        />
+        <Unread retry={unread.geo}>
+          <GeoIPSettings
+            geoData={geoData}
+            setGeoData={setGeoDataWithLock}
+            geoSearchTerm={geoSearchTerm}
+            setGeoSearchTerm={setGeoSearchTerm}
+            geoipStatus={geoipStatus}
+            countryCodes={countryCodes}
+          />
+        </Unread>
       </CollapsibleSection>
 
       {/* Cloud Provider Blocking */}
       <CollapsibleSection
         title={t('form.security.cloudProvider.title')}
-        summary={modeLabel(blockedCloudProviders.length > 0 ? 'override' : cloudDisableGlobal ? 'disable' : 'inherit')}
+        summary={unread.cloud ? t('common:messages.loadingError') : modeLabel(blockedCloudProviders.length > 0 ? 'override' : cloudDisableGlobal ? 'disable' : 'inherit')}
       >
-        <CloudProviderBlocking
-          blockedProviders={blockedCloudProviders}
-          setBlockedProviders={setBlockedCloudProviders}
-          challengeMode={cloudProviderChallengeMode}
-          setChallengeMode={setCloudChallengeWithLock}
-          allowSearchBots={cloudProviderAllowSearchBots}
-          setAllowSearchBots={setCloudProviderAllowSearchBots}
-          cloudDisableGlobal={cloudDisableGlobal}
-          setCloudDisableGlobal={setCloudDisableGlobal}
-        />
+        <Unread retry={unread.cloud}>
+          <CloudProviderBlocking
+            blockedProviders={blockedCloudProviders}
+            setBlockedProviders={setBlockedCloudProviders}
+            challengeMode={cloudProviderChallengeMode}
+            setChallengeMode={setCloudChallengeWithLock}
+            allowSearchBots={cloudProviderAllowSearchBots}
+            setAllowSearchBots={setCloudProviderAllowSearchBots}
+            cloudDisableGlobal={cloudDisableGlobal}
+            setCloudDisableGlobal={setCloudDisableGlobal}
+          />
+        </Unread>
       </CollapsibleSection>
     </>
   )
 }
 
-/** The WAF's tri-state, as WAFSettings derives it. */
-function wafMode(formData: CreateProxyHostRequest): 'inherit' | 'override' | 'disable' {
-  return formData.waf_use_global ? 'inherit' : formData.waf_enabled ? 'override' : 'disable'
+/** The fields of a section, or that its settings could not be read. */
+function Unread({ retry, children }: { retry?: () => void; children: ReactNode }) {
+  const { t } = useTranslation('common')
+  return retry ? <ErrorBanner title={t('messages.loadingError')} onRetry={retry} /> : children
 }
 
 /** A settings page elsewhere in the app, one row: what it is, and a way there. */

@@ -19,7 +19,7 @@ info:
     - `X-RateLimit-Remaining`: Remaining requests
     - `X-RateLimit-Reset`: Window reset time
 
-  version: 2.75.0
+  version: 3.0.1
   contact:
     name: Nginx Proxy Guard Support
     url: https://github.com/svrforum/nginxproxyguard
@@ -325,6 +325,12 @@ paths:
           schema:
             type: boolean
           description: Only enabled (`true`) or only disabled (`false`) hosts.
+        - name: protection
+          in: query
+          schema:
+            type: string
+            enum: ['off', minimal, normal, strong, custom, log_only, blocking]
+          description: Only hosts with this level of protection, or whose WAF only logs or blocks.
       responses:
         '200':
           description: List of proxy hosts
@@ -375,10 +381,108 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '409':
           description: |
-            Domain already exists, or a stream listener (host/port/protocol)
+            Domain already exists on another proxy host or on a redirect
+            host (upper and lower case are the same), or a stream listener (host/port/protocol)
             conflicts with another host. Or `code` is `nginx_reload_rejected`:
             the host is saved, but the running nginx refused to load it;
             `id` is the saved host's id and `details` nginx's message.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /proxy-hosts/precheck:
+    post:
+      tags: [Proxy Hosts]
+      summary: Check a web host before it is created
+      description: |
+        What creating a web host with these names and this backend would meet:
+        whether a name is taken, how the host would get HTTPS with
+        `auto_https`, and whether the backend answers. Changes nothing. Requires
+        the `proxy:write` scope when called with an API token.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domain_names:
+                  type: array
+                  items: { type: string }
+                  maxItems: 20
+                backend:
+                  type: string
+                  description: "`[http://|https://]host[:port]`. Without a scheme both are tried."
+      responses:
+        '200':
+          description: The result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProxyHostPrecheck'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /proxy-hosts/protection:
+    get:
+      tags: [Proxy Hosts]
+      summary: What every host is protected with
+      description: |
+        One row per host, with the state of each kind of protection as nginx runs
+        it, and which of the defaults for all hosts are on. Requires `proxy:read`.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProtectionOverview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Proxy Hosts]
+      summary: Change the protection of one or many hosts
+      description: |
+        Changes all hosts named, or none of them, with one reload of nginx. A
+        level is a name for `block_exploits`, `waf_use_global`, `waf_enabled`,
+        `waf_mode`, `waf_paranoia_level` and `waf_anomaly_threshold` of a host:
+        setting these with `PUT /proxy-hosts/{id}` does the same for one host.
+
+        With `dry_run` nothing is changed and the answer tells what would be. To
+        undo a change, send the `stored` values of its answer back as `values`.
+        Requires `proxy:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeProtectionRequest'
+      responses:
+        '200':
+          description: What was changed, or would be
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeProtectionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The change is stored, but the running nginx refused to load it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: |
+            nginx refused the configuration (`code` nginx_refused). No host was
+            changed; `host` names the one nginx complains about, if it names one.
           content:
             application/json:
               schema:
@@ -808,6 +912,92 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /proxy-hosts/{id}/priority-addresses:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [GeoIP]
+      summary: Let an address in on one host
+      description: |
+        The address skips the country, cloud and bot rules of this host and, unless it is a domain name, its WAF. An IP address, a range (CIDR) or a domain name. Only this entry
+        changes, so two people can edit the list at the same time. Requires
+        `proxy:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AllowedAddress'
+      responses:
+        '204':
+          description: Done, or it was so already.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: nginx refused the configuration (`code` nginx_refused); the list is as it was.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Stored, but the running nginx refused to load it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '400':
+          description: '`address_invalid`: neither an address nor a domain name.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    delete:
+      tags: [GeoIP]
+      summary: No longer let an address in on one host
+      description: |
+        Takes the address off the list of this host. An IP address, a range (CIDR) or a domain name. Only this entry
+        changes, so two people can edit the list at the same time. Requires
+        `proxy:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AllowedAddress'
+      responses:
+        '204':
+          description: Done, or it was so already.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: nginx refused the configuration (`code` nginx_refused); the list is as it was.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Stored, but the running nginx refused to load it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '400':
+          description: '`address_invalid`: neither an address nor a domain name.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /proxy-hosts/{id}/geo:
     get:
       tags: [GeoIP]
@@ -1326,6 +1516,106 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Dashboard'
+  /dashboard/attention:
+    get:
+      tags: [Settings]
+      summary: What needs attention now
+      description: |
+        Hosts whose backend does not answer, certificates in use that expire
+        within 14 days or failed their last renewal, a last hour with far more
+        blocked requests than usual, and a failed automatic backup. All empty
+        means nothing to do; `monitoring` is false while the host monitor is
+        switched off, has just started or cannot check. Certificates and the backup are left
+        out for a caller without certificate:read or backup:read.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: What needs attention
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  proxy_down: { type: string, format: date-time, description: nginx does not run since then, so no site answers }
+                  down_hosts:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        proxy_host_id: { type: string }
+                        domain: { type: string }
+                        backend: { type: string, description: Left out without proxy:read }
+                        reason: { type: string, enum: [backend_connect, backend_gateway] }
+                        since: { type: string, format: date-time }
+                  certificates:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        domain: { type: string }
+                        expires_at: { type: string, format: date-time }
+                        failed: { type: boolean }
+                  blocks:
+                    type: object
+                    properties:
+                      last_hour: { type: integer }
+                      usual: { type: integer }
+                  backup_failed: { type: string, format: date-time }
+                  recorded:
+                    type: object
+                    description: Hosts whose WAF has only logged for a week by now. Needs `waf:read` and `proxy:read`.
+                    properties:
+                      count: { type: integer }
+                      proxy_host_id: { type: string, format: uuid }
+                      domain: { type: string }
+                  monitoring: { type: boolean }
+  /proxy-hosts/{proxyHostId}/monitor:
+    parameters:
+      - name: proxyHostId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Proxy Hosts]
+      summary: Whether the host's backend answers
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: The monitor's state for the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostMonitor'
+        '404':
+          description: No such proxy host
+    put:
+      tags: [Proxy Hosts]
+      summary: Watch the host for outages, or leave it alone
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [alerts]
+              properties:
+                alerts: { type: boolean }
+      responses:
+        '200':
+          description: The monitor's state for the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostMonitor'
+        '400':
+          description: alerts is missing
+        '404':
+          description: No such proxy host
   /traffic/summary:
     get:
       tags: [Traffic]
@@ -1580,6 +1870,8 @@ paths:
         Streams the stored `.tar.gz` as an attachment. When a checksum was recorded it
         is sent in the `X-Checksum-SHA256` response header so the client can verify the
         download.
+
+        Needs `backup:create`: the archive holds private keys and every stored credential.
       security:
         - BearerAuth: []
       parameters:
@@ -2525,7 +2817,8 @@ paths:
       summary: Test DNS provider credentials
       description: |
         Validates a credential set without storing it — the body is the *create*
-        payload, not a provider id, so this can be called before the provider exists.
+        payload, so this can be called before the provider exists. A body with only
+        the `id` of a provider tests the credentials stored for it.
       security:
         - BearerAuth: []
       requestBody:
@@ -2533,7 +2826,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateDNSProvider'
+              oneOf:
+                - $ref: '#/components/schemas/CreateDNSProvider'
+                - type: object
+                  required: [id]
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
       responses:
         '200':
           description: Credentials valid
@@ -2570,10 +2870,11 @@ paths:
           description: |
             Keeps the redirects whose source domains or target contain this text,
             case-insensitively. The target is matched as the list shows it,
-            `scheme://domain/path` with `auto` shown as `https`. `%`, `_` and `\`
-            are matched literally. Surrounding spaces are ignored; the total and
-            page count describe the matches. More than 255 characters, a control
-            character or text that is not UTF-8 is a 400.
+            `scheme://domain/path` with `auto` shown as `http(s)`; `https` finds
+            such a target too. `%`, `_` and `\` are matched literally. Surrounding
+            spaces are ignored; the total and page count describe the matches. More
+            than 255 characters, a control character or text that is not UTF-8 is a
+            400.
           schema:
             type: string
             maxLength: 255
@@ -2623,6 +2924,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RedirectHost'
+        '409':
+          description: Another host that is on answers to one of the domains
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '400':
           description: domain_names empty or forward_domain_name missing
   /redirect-hosts/{id}:
@@ -3194,6 +3501,63 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DNSConfirmConflict'
+  /system-settings/trusted-addresses:
+    post:
+      tags: [Settings]
+      summary: Let an address in on every host
+      description: |
+        The address skips bans, blocklists, country, cloud and bot rules, rate limits, access lists and the maintenance page of every host. An IP address, a range (CIDR) or a domain name. Only this entry
+        changes, so two people can edit the list at the same time. Requires
+        `settings:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AllowedAddress'
+      responses:
+        '200':
+          description: Done; the settings as PUT answers them. nginx takes the change in the background.
+        '204':
+          description: Done, or it was so already.
+        '400':
+          description: '`address_invalid`: neither an address nor a domain name.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    delete:
+      tags: [Settings]
+      summary: No longer let an address in on every host
+      description: |
+        Takes the address off the list of trusted addresses. An IP address, a range (CIDR) or a domain name. Only this entry
+        changes, so two people can edit the list at the same time. Requires
+        `settings:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AllowedAddress'
+      responses:
+        '200':
+          description: Done; the settings as PUT answers them. nginx takes the change in the background.
+        '204':
+          description: Done, or it was so already.
+        '400':
+          description: '`address_invalid`: neither an address nor a domain name.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /system-settings/trusted-dns-confirm:
     post:
       tags: [Settings]
@@ -4018,8 +4382,10 @@ paths:
           description: >-
             Which perimeter feature blocked the request. `blocked` matches every
             blocked request, whatever the reason: a row with a reason, or a 403
-            that never reached an upstream (a WAF block leaves its access row at
-            `none`).
+            that never reached an upstream (up to v3.0.0 a WAF block left its
+            access row at `none`). A WAF block has two rows, the WAF's event and
+            the access row: `waf` lists the events, and with `log_type=access` the
+            access rows.
           schema:
             type: string
             enum:
@@ -4405,10 +4771,10 @@ paths:
         when empty, and `paranoia_level` / `anomaly_threshold` are ignored when
         `<= 0`.
 
-        On success all proxy host configs are regenerated before the response is
-        sent; a regeneration failure returns 500 with the new values already
-        persisted. The reload that follows applies it to the running WAF; no
-        proxy restart is needed.
+        The hosts that use the default are regenerated and nginx is reloaded
+        before the response is sent; no proxy restart is needed. When nginx
+        refuses the configuration, the default is put back as it was and the
+        answer is 422 (`code` nginx_refused).
       security:
         - BearerAuth: []
       requestBody:
@@ -4424,6 +4790,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GlobalWAF'
+        '422':
+          description: nginx refused the configuration (`code` nginx_refused); the default is as it was.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '400':
           $ref: '#/components/responses/BadRequest'
         '500':
@@ -5122,8 +5494,8 @@ paths:
       description: |
         Deletes the settings row and inserts a fresh one, so every global nginx
         setting reverts to its database column default. Then regenerates
-        `nginx.conf`, all proxy host configs and all enabled redirect host
-        configs and reloads nginx. Takes no request body.
+        `nginx.conf`, the default server, all proxy host configs and all
+        enabled redirect host configs and reloads nginx. Takes no request body.
 
         Failures in any of those regeneration steps are logged, not returned —
         a 200 means the database was reset, not that nginx necessarily reloaded
@@ -5178,7 +5550,8 @@ paths:
         connections, `multi_accept`, `sendfile`, `tcp_nopush`, `tcp_nodelay`,
         keepalive timeout and requests, `server_tokens`, gzip enabled and
         compression level, brotli enabled and compression level, `ssl_protocols`,
-        `ssl_prefer_server_ciphers` and `ssl_ecdh_curve`. Every other setting
+        `ssl_ecdh_curve`, and `ssl_prefer_server_ciphers` when the preset turns
+        it on. Every other setting
         keeps its current value — including fields the preset table itself
         defines (`use_epoll`, the proxy buffer sizes, the `open_file_cache`
         group, `gzip_min_length`, `brotli_static`, `client_max_body_size`, the
@@ -7580,7 +7953,8 @@ paths:
         Multipart upload of a `.tar.gz` produced by this system. The file is stored as a
         new backup row (backup_type "uploaded"), its SHA-256 recorded, and the restore
         runs synchronously before the response is written. Returns 206 when the restore
-        was partial.
+        was partial. The API has no size limit of its own; the panel's nginx accepts
+        up to 2 GB.
       security:
         - BearerAuth: []
       requestBody:
@@ -7813,6 +8187,9 @@ paths:
         returns a ZIP; every other type returns a single PEM file. `chain` requires an
         issuer certificate to be present.
 
+        `key` and `all` contain the private key and need `certificate:write`; the other
+        types need `certificate:read`.
+
         If the stored PEM data is missing but the certificate files are still on disk
         (rows damaged by the pre-2.45.0 write path), the material is read back from
         those files, saved to the certificate, and served — no separate repair step.
@@ -7845,6 +8222,8 @@ paths:
                 format: binary
         '400':
           description: Not issued, PEM data missing, chain unavailable, or invalid type
+        '403':
+          description: '`type` is `key` or `all` and the caller has no `certificate:write`'
         '404':
           description: Certificate not found
 
@@ -8075,6 +8454,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IPBanHistoryListResponse'
+
+  /block-check:
+    get:
+      tags: [Security]
+      summary: Why an address is blocked at a host
+      description: |
+        The settings that stop the address at the host now, judged from the
+        data its nginx config is rendered from, and what was blocked for it
+        in the last 24 hours. What depends on the request itself (WAF, bots,
+        exploits, paths, rate) appears only among the recent blocks.
+
+        Without `ip`, the addresses blocked at the host lately; without
+        `host`, the domains the address was blocked at. One of the two is
+        needed. Requires the
+        waf:read permission. The blocked requests and addresses are left out
+        without logs:read (`logs_hidden`), and the names and rules of access
+        lists without access:read.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: host
+          in: query
+          description: The domain the visitor opened
+          schema:
+            type: string
+          example: app.example.com
+        - name: ip
+          in: query
+          schema:
+            type: string
+          example: 192.0.2.10
+      responses:
+        '200':
+          description: The answer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlockCheckResult'
+        '400':
+          description: Neither host nor address, or a malformed address
 
   /banned-ips/stats/ip/{ip}:
     get:
@@ -9157,6 +9576,62 @@ paths:
                 $ref: '#/components/schemas/ProxyHostTestResult'
         '404':
           $ref: '#/components/responses/NotFound'
+  /proxy-hosts/{id}/https:
+    post:
+      tags: [Proxy Hosts]
+      summary: Turn HTTPS on, or try again
+      description: |
+        Gets HTTPS for a web host that has none, the way `auto_https` does on
+        creation, or orders again after a certificate could not be obtained.
+        The answer comes before the certificate; see `https` of the host.
+        Requires the `proxy:write` scope, and `certificate:write` when a new
+        certificate has to be ordered.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dns_provider_id:
+                  type: string
+                  format: uuid
+                  description: Check the names through this DNS provider instead of over port 80.
+      responses:
+        '200':
+          description: The host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProxyHost'
+        '400':
+          description: |
+            No certificate is possible; `code` says why (`not_public`,
+            `needs_dns_provider`, `private_address`), or a TCP/UDP host.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: A new certificate is needed and the caller may not order one (`code` `needs_permission`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Saved, but the running nginx refused to load it (`nginx_reload_rejected`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /proxy-hosts/{id}/clone:
     post:
       tags: [Proxy Hosts]
@@ -9446,10 +9921,12 @@ paths:
         disabled (self-signed certificates) and redirects not followed; only the
         first 1 KiB of the response body is read and discarded.
 
-        `blocked` is true when the response status is 403, 406 or 429. A transport
-        error is also reported as blocked, with `status_code` 0 and
-        " (Connection failed - possibly blocked)" appended to `description` — that
-        case still returns 200, not 5xx.
+        With `host_header` and no `target_url` the request goes to NPG's own nginx,
+        over HTTPS when it has a certificate for that name.
+
+        `blocked` is true when the response status is 403, 406 or 429. When nobody
+        answered, `error` says why, `status_code` is 0 and `blocked` false; the
+        response is still 200, not 5xx. Before 2.79.0 this was reported as blocked.
 
         Requires the `waf:read` scope when called with an API token: this endpoint
         reads no data but does make NPG originate traffic.
@@ -9470,8 +9947,8 @@ paths:
                 $ref: '#/components/schemas/WAFTestResult'
         '400':
           description: |
-            Body did not decode, `target_url` was empty, `target_url` did not parse
-            as a URL, or `attack_type` is not one of the twelve pattern ids.
+            Body did not decode, `target_url` and `host_header` were both empty,
+            `target_url` did not parse as a URL, or `attack_type` is not one of the twelve pattern ids.
           content:
             application/json:
               schema:
@@ -9492,11 +9969,10 @@ paths:
         timeout each, TLS verification off, redirects not followed). There is no
         `attack_type` in the body — the whole catalogue is used.
 
-        Two differences from the single test: results are produced by iterating a Go
-        map, so the array order is **not** stable between calls, and a transport
-        failure sets `status_code` 0 and `blocked` true without appending anything to
-        `description`. A pattern whose request object cannot be constructed is
-        skipped, so the array can be shorter than twelve entries.
+        The results are sorted by `attack_type`. When nobody answers the first one,
+        the others are not sent and carry the same `error`. A pattern whose request
+        object cannot be constructed is skipped, so the array can be shorter than
+        twelve entries.
       security:
         - BearerAuth: []
       requestBody:
@@ -9507,7 +9983,7 @@ paths:
               $ref: '#/components/schemas/WAFTestAllRequest'
       responses:
         '200':
-          description: One result per pattern, in non-deterministic order
+          description: One result per pattern
           content:
             application/json:
               schema:
@@ -9515,7 +9991,7 @@ paths:
                 items:
                   $ref: '#/components/schemas/WAFTestResult'
         '400':
-          description: Body did not decode, `target_url` was empty, or it did not parse as a URL
+          description: Body did not decode, `target_url` and `host_header` were both empty, or `target_url` did not parse as a URL
           content:
             application/json:
               schema:
@@ -9609,17 +10085,19 @@ paths:
   /upstreams/{id}/health:
     get:
       tags: [Security]
-      summary: Get health status of an upstream pool
+      summary: Check the servers of an upstream pool
       description: |
-        Health snapshot for one upstream pool. `id` is the **upstream** id (the `id`
-        field of the object returned by `/proxy-hosts/{id}/upstream`), not a proxy
-        host id.
+        Opens a connection to every server of the pool, the way nginx reaches it, and
+        says which of them take it. `id` is the **upstream** id (the `id` field of the
+        object returned by `/proxy-hosts/{id}/upstream`), not a proxy host id.
 
-        `healthy_count` and `unhealthy_count` are computed at request time from the
-        stored server rows: a server counts as healthy only when `is_healthy` is true
-        **and** `is_down` is false; everything else counts as unhealthy. The values
-        are read from storage, not measured by this call. `response_time_ms` is never
-        populated by this endpoint and is therefore always absent.
+        A server that does not answer is waited for, up to about nine seconds.
+        Servers with `is_down` get no traffic: they are not tried and count as
+        unhealthy. The servers of a UDP host and servers on a unix socket cannot be
+        checked: they count as healthy and have no `last_check_at`.
+
+        Up to v3.0.0 this answer was read from storage and always healthy. NPG also
+        watches the backend of every host by itself: `/proxy-hosts/{proxyHostId}/monitor`.
 
         Requires the `proxy:read` scope when called with an API token.
       security:
@@ -10998,6 +11476,117 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /exceptions:
+    get:
+      tags: [WAF]
+      summary: Everything that is let past a protection
+      description: |
+        One reading of every list of exceptions: addresses that are let in on all
+        hosts or on one, entries of access lists, rate limits and blocked paths,
+        and rules, bots, paths and blocklist entries that are left out. `unused`
+        says why a row changes nothing at the moment. Rows whose own page the
+        caller may not read are only counted in `hidden`. Requires `waf:read`.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExceptionList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /waf/observations:
+    get:
+      tags: [WAF]
+      summary: What the WAF of each host met in seven days
+      description: |
+        By proxy host id. `would_block` counts the requests that a host whose WAF
+        only logs would have blocked. Kept for five minutes. Requires `waf:read`.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hosts:
+                    type: object
+                    additionalProperties:
+                      $ref: '#/components/schemas/WAFObservation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /waf/hosts/{id}/observation:
+    get:
+      tags: [WAF]
+      summary: What one host would have blocked, sorted
+      description: |
+        The requests of the last seven days that would have been blocked, in groups
+        that look alike, and what else would start with blocking. The verdicts are
+        for sorting; nothing is allowed because of one. Requires `waf:read`. The
+        groups and `one_address` are left out without `logs:read`.
+      parameters:
+        - $ref: '#/components/parameters/ProxyHostId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WAFHostObservation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /waf/hosts/{id}/exclusions:
+    post:
+      tags: [WAF]
+      summary: One exception for several rules
+      description: |
+        Switches the rules off for one address, one argument or the whole host, with
+        one reload of nginx. Rules that have this exception are left alone. Requires
+        `waf:write`.
+      parameters:
+        - $ref: '#/components/parameters/ProxyHostId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rule_ids]
+              properties:
+                rule_ids: { type: array, minItems: 1, maxItems: 50, items: { type: integer } }
+                scope_type: { type: string, enum: [host, uri, param], default: host }
+                scope_value: { type: string }
+                reason: { type: string }
+      responses:
+        '201':
+          description: The rules that got the exception
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  added: { type: array, items: { type: integer } }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          description: nginx refused the configuration (`code` nginx_refused); no exception was stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /waf/hosts/{id}/history:
     get:
       tags: [WAF]
@@ -11999,9 +12588,9 @@ paths:
         `{data, total, page, per_page, total_pages}`; `data` is `[]` (never null)
         when empty.
 
-        No field is masked on read: `provider_url` and the whole `config` object —
-        including any shared secret carried in `config.request_headers[].value` —
-        come back verbatim. Treat this response as sensitive.
+        `config.request_headers[].value` carries the shared secret or API key for the
+        verifier and is never returned: `********` stands for it. Sending that back in
+        an update keeps the stored value.
 
         Role permission `authprovider:read`; API tokens additionally need the
         `proxy:read` scope.
@@ -12406,7 +12995,12 @@ components:
           description: "The request field a 400 is about, by its position in the request (access lists: items[2].address; exception lists: allowed_hostnames[1], exception_ips[0], global_trusted_ips[3] for the fourth line, whitelist_ips)."
         code:
           type: string
-          description: "Machine-readable reason, when there is one. nginx_reload_rejected (409): the change is saved, but the running nginx refused to load it; details holds nginx's message. Access list rules (400, with field): hostname_needs_kind, deny_hostname, duplicate_hostname, deny_all_with_hostname, legacy_not_in_list, limit, or the code of a domain name rule. Exception lists (URI block exceptions, priority allow, rate limit exceptions, global trusted list; 400, with field): hostname_in_ip_field (a domain name in an IP field; error names the field that takes it), limit, or the code of a domain name rule. POST /access-lists/{id}/dns-confirm and the exception lists' dns-confirm routes: not_in_list, not_in_review (400); lookup_unavailable, observation_changed (409)."
+          description: "Machine-readable reason, when there is one. nginx_reload_rejected (409): the change is saved, but the running nginx refused to load it; details holds nginx's message. Access list rules (400, with field): hostname_needs_kind, deny_hostname, duplicate_hostname, deny_all_with_hostname, legacy_not_in_list, limit, or the code of a domain name rule. Exception lists (URI block exceptions, priority allow, rate limit exceptions, global trusted list; 400, with field): hostname_in_ip_field (a domain name in an IP field; error names the field that takes it), limit, or the code of a domain name rule. POST /access-lists/{id}/dns-confirm and the exception lists' dns-confirm routes: not_in_list, not_in_review (400); lookup_unavailable, observation_changed (409). Global settings (500): nginx_busy, nginx_config_rejected; the values are stored, nginx keeps its old configuration, and details holds the reason. Proxies in front of NPG (400): proxy_entry_invalid, proxy_entries_too_many, proxy_range_too_wide, proxy_range_everyone, proxy_addresses_too_many. Cloudflare Tunnel (400): locally_managed. GeoIP update (400): license_key_missing, account_id_invalid."
+        params:
+          type: object
+          additionalProperties:
+            type: string
+          description: "The values in the sentence of a code: entry, prefix, count and max for the proxies in front of NPG."
         id:
           type: string
           format: uuid
@@ -12479,6 +13073,10 @@ components:
           enum: [http, stream]
           default: http
           description: Anything other than `stream` (case-insensitive) is normalised to `http`.
+        https:
+          allOf:
+            - $ref: '#/components/schemas/HostHTTPS'
+          readOnly: true
         domain_names:
           type: array
           items:
@@ -12644,6 +13242,13 @@ components:
             row is never mutated, so this endpoint keeps returning the host's own
             stored WAF columns, not the effective ones. If no global WAF row
             exists, the host's own columns are used.
+        protection:
+          allOf:
+            - $ref: '#/components/schemas/HostProtection'
+          readOnly: true
+          description: |
+            How the host is checked for attacks, as nginx runs it. Left out for
+            TCP/UDP hosts. Ignored when it is sent.
         waf_effective:
           type: object
           readOnly: true
@@ -12791,6 +13396,16 @@ components:
         stream_proxy_timeout:
           type: integer
           default: 0
+        auto_https:
+          type: boolean
+          default: false
+          description: |
+            Web hosts only: the host gets HTTPS by itself, with a certificate
+            that covers its names or with a new one that is obtained after the
+            host is saved (HTTP until then, see ProxyHost.https). When no
+            certificate is possible, or the caller may not order one
+            (`certificate:write`), the host is created with HTTP. Not together
+            with ssl_enabled or certificate_id. An instruction: it is not stored.
         ssl_enabled:
           type: boolean
           default: false
@@ -13089,6 +13704,9 @@ components:
           format: date-time
         dns_provider:
           $ref: '#/components/schemas/DNSProvider'
+        test:
+          type: boolean
+          description: Issued by Let's Encrypt's test service, which browsers do not trust. Absent otherwise.
     RateLimit:
       type: object
       description: A proxy host's own rate-limit row. This is the stored row, not the value in force after global-default resolution.
@@ -13401,24 +14019,36 @@ components:
           enum: [round_robin, least_conn, ip_hash, random]
         health_check_enabled:
           type: boolean
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_interval:
           type: integer
-          description: Seconds between checks.
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_timeout:
           type: integer
-          description: Seconds before a check is considered failed.
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_path:
           type: string
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_expected_status:
           type: integer
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         keepalive:
           type: integer
           description: Size of the keepalive connection cache to the upstream.
         is_healthy:
           type: boolean
+          deprecated: true
+          description: Always true. `/upstreams/{id}/health` checks the servers.
         last_check_at:
           type: string
           format: date-time
+          deprecated: true
+          description: Never set.
         created_at:
           type: string
           format: date-time
@@ -14327,8 +14957,10 @@ components:
             and `challenge_mode` on cloud-provider blocking.
         page_title:
           type: string
+          description: Shown on the CAPTCHA page as it is, in every language. Empty, or a default nobody changed, leaves the page's own title in the visitor's language.
         page_message:
           type: string
+          description: Shown above the CAPTCHA, by the same rule as `page_title`.
         theme:
           type: string
           enum: [light, dark]
@@ -15345,6 +15977,13 @@ components:
         catchall_detail:
           type: string
           description: Operator-readable explanation for conflict/invalid_remote/unreachable
+        catchall_code:
+          type: string
+          enum: [locally_managed, cleanup_no_credentials, cleanup_failed, last_rule_foreign, last_rule_hostname, last_rule_unreadable]
+          description: Names the reason in `catchall_detail`; omitted for a detail without a code
+        catchall_value:
+          type: string
+          description: What the code is about, such as the service of a foreign last rule or an error; omitted when there is nothing to name
     GlobalURIBlock:
       type: object
       description: |
@@ -16092,6 +16731,8 @@ components:
             - disk.space_recovered
             - dns_entry.review
             - dns_entry.apply_failed
+            - host.down
+            - host.recovered
         severity:
           type: string
           enum: [error, warning, info]
@@ -17282,6 +17923,18 @@ components:
             needs_renewal:
               type: boolean
               description: True when days_until_expiry is 30 or less (including negatives)
+            error_code:
+              type: string
+              description: >-
+                Why no certificate was obtained, read from error_message:
+                rate_limited, caa, dns_provider, private_address, dns_missing,
+                front_https, unreachable, blocked, wrong_server, not_allowed,
+                interrupted, authority_unreachable or other. Absent without an
+                error.
+            next_retry:
+              type: string
+              format: date-time
+              description: When a certificate that was never issued is ordered again by itself. Absent when it is not.
     CertificateListResponse:
       type: object
       properties:
@@ -17956,6 +18609,101 @@ components:
           type: string
         count:
           type: integer
+    HostMonitor:
+      type: object
+      properties:
+        proxy_host_id: { type: string }
+        alerts:
+          type: boolean
+          description: >-
+            Whether the host is checked. Web hosts are unless switched off, TCP
+            hosts are not unless switched on.
+        watched:
+          type: boolean
+          description: The monitor has settled on a state
+        down: { type: boolean }
+        reason: { type: string, enum: [backend_connect, backend_gateway] }
+        since: { type: string, format: date-time }
+
+    BlockCheckResult:
+      type: object
+      properties:
+        host: { type: string }
+        host_id: { type: string }
+        host_found: { type: boolean }
+        ip: { type: string }
+        country_code: { type: string }
+        country: { type: string }
+        trusted:
+          type: boolean
+          description: A global trusted IP; no blocking rule applies
+        domain_entries:
+          type: boolean
+          description: A domain entry, which is not looked up here, may let the address in
+        checks:
+          type: array
+          items:
+            type: object
+            properties:
+              kind:
+                type: string
+                enum: [banned_ip, filter_subscription, geo_block, cloud_provider_block, cloud_provider_challenge, access_denied, login, maintenance, host_disabled]
+              verdict: { type: string, enum: [blocks, challenges, login] }
+              ban_id: { type: string }
+              ban_global: { type: boolean }
+              reason: { type: string }
+              expires_at: { type: string, format: date-time }
+              source_id: { type: string }
+              source_name: { type: string }
+              matched: { type: string }
+              mode: { type: string, enum: [whitelist, blacklist] }
+        recent:
+          type: array
+          items:
+            type: object
+            properties:
+              kind:
+                type: string
+                description: >-
+                  waf, unrecorded (a 403 without a recorded reason, or the
+                  access row of a WAF block),
+                  filter_subscription_ua (a subscribed User-Agent list, named in
+                  rule_message, with its entry in target) or a block_reason of
+                  the logs
+              rule_id: { type: integer }
+              rule_message: { type: string }
+              target:
+                type: string
+                description: Where the WAF rule found it, such as ARGS:content
+              excepted:
+                type: boolean
+                description: The rule has since been switched off for such a request
+              count: { type: integer }
+              last_seen: { type: string, format: date-time }
+              last_uri: { type: string }
+              log_id: { type: string }
+              log_created_at: { type: string, format: date-time }
+        clients:
+          type: array
+          items:
+            type: object
+            properties:
+              ip: { type: string }
+              count: { type: integer }
+              last_seen: { type: string, format: date-time }
+        hosts:
+          type: array
+          items:
+            type: object
+            properties:
+              host: { type: string }
+              count: { type: integer }
+              last_seen: { type: string, format: date-time }
+        window_hours: { type: integer }
+        logs_hidden:
+          type: boolean
+          description: The caller may not read logs, so recent and clients are empty
+
     BannedIPStats:
       type: object
       description: |
@@ -18774,6 +19522,12 @@ components:
             type: string
           minItems: 1
           description: New domain names (or stream labels) for the clone.
+        auto_https:
+          type: boolean
+          description: |
+            The clone gets HTTPS by itself, as `auto_https` does for a new host.
+            Not together with certificate_id or cert_provider, and only for web
+            hosts. The redirect from HTTP is copied from a source that has HTTPS.
         certificate_id:
           type: string
           format: uuid
@@ -18822,6 +19576,279 @@ components:
         count:
           type: integer
       required: [name, count]
+    HostHTTPS:
+      type: object
+      description: How a web host's HTTPS stands. Absent while ssl_enabled is false.
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [active, waiting, failed]
+          description: "`waiting`: the certificate is being obtained and the site answers over HTTP. `failed`: it could not be obtained."
+        expires_at: { type: string, format: date-time }
+        self_signed: { type: boolean }
+        test: { type: boolean, description: From Let's Encrypt's test service; browsers warn. }
+        redirect_pending: { type: boolean, description: 'Whether visitors are sent from HTTP to HTTPS is still open. NPG decides once the certificate is there and every name has a public DNS record.' }
+        code:
+          type: string
+          enum: [rate_limited, caa, dns_provider, dns_missing, private_address, front_https, unreachable, blocked, wrong_server, not_allowed, interrupted, authority_unreachable, no_certificate, other]
+          description: Why it failed, or `dns_missing` while it waits for the name to appear in DNS.
+        message: { type: string, description: The certificate authority's own words. }
+        next_retry: { type: string, format: date-time, description: When it is tried again by itself. }
+      description: |
+        `expires_at`, `self_signed`, `test`, `message` and `next_retry` are left out without `certificate:read`.
+    AllowedAddress:
+      type: object
+      required: [address]
+      properties:
+        address: { type: string, example: 192.0.2.24 }
+    ExceptionList:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Exception'
+        trusted_skip_waf: { type: boolean, description: Addresses let in on every host are not checked by the WAF either. }
+        hidden: { type: object, additionalProperties: { type: integer }, description: Rows held back, by the permission they need. }
+    Exception:
+      type: object
+      description: Without `host_id` it applies to all hosts, or to the `hosts` that use what it belongs to.
+      properties:
+        kind:
+          type: string
+          enum: [trusted, priority, country, access_list, rate_limit, paths, waf_rule, exploit_rule, exploit_paths, bot, sign_in, blocklist]
+        value: { type: string }
+        is_name: { type: boolean, description: A domain name, let in at whatever address it has. }
+        host_id: { type: string, format: uuid }
+        host: { type: string }
+        hosts: { type: integer }
+        ref_id: { type: string, description: 'The access list, blocklist or exploit rule it belongs to.' }
+        ref_name: { type: string }
+        rule_id: { type: string }
+        scope_type: { type: string, enum: [host, uri, param] }
+        scope_value: { type: string }
+        reason: { type: string }
+        by: { type: string }
+        at: { type: string, format: date-time }
+        unused: { type: string, enum: [host_off, feature_off, no_host, ignored], description: 'Why it changes nothing at the moment; `ignored`: neither an address nor a range, so nginx does not get it.' }
+    WAFObservation:
+      type: object
+      properties:
+        would_block: { type: integer }
+        matched: { type: integer, description: Requests at least one rule matched. }
+        last_seen: { type: string, format: date-time }
+    WAFHostObservation:
+      allOf:
+        - $ref: '#/components/schemas/WAFObservation'
+        - type: object
+          properties:
+            since: { type: string, format: date-time, description: Counted from here. At most seven days back, and not before the WAF ran with these values. }
+            refused_anyway: { type: integer, description: Would-be blocks the site itself answered with 401, 403 or 429. }
+            too_many: { type: boolean, description: Counted, but too many to sort in time. }
+            more_groups: { type: integer, description: Smaller groups that are counted and left out of `groups`. }
+            auto_ban_hidden: { type: boolean, description: 'The caller lacks `settings:read`, so `auto_ban` is left out whether automatic bans are on or not.' }
+            auto_ban:
+              type: object
+              description: Set when the WAF bans addresses by itself, which only a host that blocks causes.
+              properties:
+                addresses: { type: integer, description: At least so many would have been banned. }
+                from_home: { type: boolean }
+            fail2ban: { type: boolean, description: The Fail2ban of the host counts 403. }
+            one_address: { type: string, description: Nearly all visitors come from this address. }
+            groups:
+              type: array
+              items:
+                type: object
+                properties:
+                  rules: { type: array, items: { type: object, properties: { rule_id: { type: integer }, message: { type: string } } } }
+                  attack_type: { type: string }
+                  target: { type: string }
+                  path: { type: string }
+                  paths: { type: integer }
+                  methods: { type: array, items: { type: string } }
+                  requests: { type: integer }
+                  clients: { type: integer }
+                  days: { type: integer }
+                  accepted: { type: integer }
+                  unknown: { type: integer }
+                  refused: { type: integer }
+                  from_home: { type: integer }
+                  verdict: { type: string, enum: [normal, unsure, attack] }
+                  reasons: { type: array, items: { type: string, enum: [answered, refused, unknown_paths, from_home, protocol, several_days, scanner, many_findings] } }
+                  allowed: { type: boolean, description: Exceptions made since cover all rules. }
+                  offer:
+                    type: object
+                    description: The smallest exception that lets these requests through.
+                    properties:
+                      rule_ids: { type: array, items: { type: integer } }
+                      scope_type: { type: string, enum: [host, uri, param] }
+                      scope_value: { type: string }
+                  unreadable_body: { type: boolean, description: The body could not be read. No exception is offered. }
+                  log_id: { type: string }
+                  log_created_at: { type: string, format: date-time }
+    HostProtection:
+      type: object
+      description: A name for the exploit blocking and WAF values a host runs with.
+      properties:
+        level:
+          type: string
+          enum: ['off', minimal, normal, strong, custom]
+          description: |
+            `minimal` is exploit blocking only; `normal` and `strong` add the WAF
+            at sensitivity 1 or 2 with score 5; `custom` is any other mix.
+        waf: { type: string, enum: ['off', log_only, blocking] }
+        sensitivity: { type: integer, description: Paranoia level nginx runs with. Left out while the WAF is off. }
+        score: { type: integer, description: Anomaly threshold nginx runs with. Left out while the WAF is off. }
+        block_exploits: { type: boolean }
+        source: { type: string, enum: [default, host], description: Whether the WAF follows the default for all hosts. }
+        since: { type: string, format: date-time, description: Since when the WAF runs with these values. }
+    StoredProtection:
+      type: object
+      description: The six fields of a host a level is a name for.
+      properties:
+        block_exploits: { type: boolean }
+        waf_use_global: { type: boolean }
+        waf_enabled: { type: boolean }
+        waf_mode: { type: string }
+        waf_paranoia_level: { type: integer, minimum: 1, maximum: 4 }
+        waf_anomaly_threshold: { type: integer, minimum: 1, maximum: 100 }
+    ChangeProtectionRequest:
+      type: object
+      description: |
+        Give exactly one of `use_default`, `level` and `values`, or `waf` alone to
+        switch between logging and blocking and keep the rest.
+      properties:
+        host_ids:
+          type: array
+          maxItems: 1000
+          items: { type: string, format: uuid }
+        use_default: { type: boolean, description: The WAF of the hosts follows the default for all hosts. Exploit blocking stays as it is. }
+        block_exploits: { type: boolean, description: 'With `use_default`: also turn exploit blocking on.' }
+        level: { type: string, enum: ['off', minimal, normal, strong], description: For these hosts only. }
+        waf:
+          type: string
+          enum: [log_only, blocking]
+          description: |
+            For `normal` and `strong`. Left out, a host that blocks now goes on
+            blocking unless the level is stricter, and every other host only logs.
+        values:
+          type: object
+          description: Stored values by host id, as `stored` gave them. Undoes a change.
+          additionalProperties:
+            $ref: '#/components/schemas/StoredProtection'
+        expected:
+          type: object
+          description: |
+            Goes with `values`: what the hosts have to have now, as `written`
+            gave it. A host that has something else was changed since; it stays as
+            it is and is listed under `skipped` as `changed`.
+          additionalProperties:
+            $ref: '#/components/schemas/StoredProtection'
+        dry_run: { type: boolean }
+    ChangeProtectionResponse:
+      type: object
+      properties:
+        changes:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              enabled: { type: boolean }
+              before: { $ref: '#/components/schemas/HostProtection' }
+              after: { $ref: '#/components/schemas/HostProtection' }
+              stored: { $ref: '#/components/schemas/StoredProtection' }
+              written: { $ref: '#/components/schemas/StoredProtection' }
+              notes:
+                type: array
+                items: { type: string, enum: [stops_blocking, starts_blocking, blocks_unseen, exploits_off, exploits_stay_off, holds_uploads] }
+        skipped:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              reason: { type: string, enum: [stream, missing, unchanged, changed] }
+    ProtectionOverview:
+      type: object
+      description: '`default` and `defaults` are left out without `waf:read`; a host that follows one then has the state `default`.'
+      properties:
+        default: { $ref: '#/components/schemas/HostProtection' }
+        defaults:
+          type: object
+          description: Which defaults for all hosts are on, by country, cloud, bots, rate_limit and headers.
+          additionalProperties: { type: boolean }
+        hosts:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              enabled: { type: boolean }
+              proxy_type: { type: string, enum: [http, stream] }
+              config_status: { type: string }
+              tags: { type: array, items: { type: string } }
+              protection: { $ref: '#/components/schemas/HostProtection' }
+              states:
+                type: object
+                description: |
+                  By country, cloud, bots, rate_limit, headers, fail2ban, sign_in and
+                  access_list. Left out for TCP/UDP hosts.
+                additionalProperties: { type: string, enum: ['on', 'off', default_on, default_off, default] }
+    ProxyHostPrecheck:
+      type: object
+      required: [names]
+      properties:
+        names:
+          type: array
+          items:
+            type: object
+            required: [name, valid]
+            properties:
+              name: { type: string }
+              valid: { type: boolean }
+              taken_by:
+                type: object
+                description: The host that already answers to the name.
+                properties:
+                  kind: { type: string, enum: [proxy, redirect] }
+                  id: { type: string }
+              resolves:
+                type: boolean
+                description: Whether public DNS has an address for the name. Absent when unknown.
+        https:
+          type: object
+          description: How the host would get HTTPS with auto_https.
+          required: [method]
+          properties:
+            method: { type: string, enum: [existing, web, dns, self_signed, none] }
+            reason: { type: string, enum: [not_public, needs_dns_provider, private_address, needs_permission] }
+            certificate:
+              type: object
+              properties:
+                id: { type: string }
+                name: { type: string }
+                expires_at: { type: string, format: date-time }
+            dns_provider:
+              type: object
+              properties:
+                id: { type: string }
+                name: { type: string }
+            tunnel: { type: boolean }
+            staging: { type: boolean }
+        backend:
+          type: object
+          required: [scheme, host, port, valid, answers]
+          properties:
+            scheme: { type: string }
+            host: { type: string }
+            port: { type: integer }
+            valid: { type: boolean }
+            answers: { type: boolean }
     ProxyHostGroups:
       type: object
       properties:
@@ -19471,11 +20498,17 @@ components:
           type: boolean
         is_healthy:
           type: boolean
+          deprecated: true
+          description: Always true. `/upstreams/{id}/health` checks the servers.
         last_check_at:
           type: string
           format: date-time
+          deprecated: true
+          description: Never set.
         last_error:
           type: string
+          deprecated: true
+          description: Never set.
         created_at:
           type: string
           format: date-time
@@ -19500,7 +20533,7 @@ components:
           default: http
         servers:
           type: array
-          description: Replaces the whole server list. Each entry's zero-valued port, weight, max_fails and fail_timeout are stored as 80, 1, 3 and 30; is_healthy is always stored true.
+          description: Replaces the whole server list. Each entry's zero-valued port, weight, max_fails and fail_timeout are stored as 80, 1, 3 and 30.
           items:
             type: object
             required: [address]
@@ -19528,14 +20561,24 @@ components:
           enum: [round_robin, least_conn, ip_hash, random]
         health_check_enabled:
           type: boolean
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_interval:
           type: integer
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_timeout:
           type: integer
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_path:
           type: string
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         health_check_expected_status:
           type: integer
+          deprecated: true
+          description: "No effect: NPG checks backends by itself. Kept so that existing requests and backups work."
         keepalive:
           type: integer
     UpdateChallengeConfig:
@@ -19598,12 +20641,11 @@ components:
       type: object
       description: |
         Body for a single WAF self-test. Depending on the pattern, the payload is
-        appended to the URL path, appended as a query string, or sent as a request
-        header — the caller does not choose.
+        sent as a query string or as a request header; the caller does not choose.
       properties:
         target_url:
           type: string
-          description: Base URL the payload is appended to. Required; an empty value is rejected with 400.
+          description: Base URL the payload is appended to. May be left out with host_header, which then asks NPG's own nginx.
         attack_type:
           type: string
           description: Id of a built-in pattern. Anything else is rejected with 400.
@@ -19632,7 +20674,7 @@ components:
       properties:
         target_url:
           type: string
-          description: Base URL every payload is appended to. Required; an empty value is rejected with 400.
+          description: Base URL every payload is appended to. May be left out with host_header, which then asks NPG's own nginx.
         host_header:
           type: string
           description: Overrides the outbound Host header for every request in the sweep.
@@ -19645,20 +20687,27 @@ components:
           description: Pattern id that produced this result.
         test_url:
           type: string
-          description: URL actually requested, including any appended path or query payload.
+          description: URL actually requested, including the query payload.
         status_code:
           type: integer
           description: Upstream response status, or 0 when the request never completed.
         blocked:
           type: boolean
-          description: True for status 403, 406 or 429, and also true when the connection failed.
+          description: True for status 403, 406 or 429.
+        error:
+          type: string
+          description: Why the test says nothing about the WAF. Absent otherwise.
+        code:
+          type: string
+          enum: [no_answer, refuses_anyway]
+          description: With `error`, no answer came, or the site refuses a harmless request from NPG as well.
         response_time_ms:
           type: integer
           format: int64
           description: Wall-clock time of the outbound request in milliseconds, measured even on failure.
         description:
           type: string
-          description: The pattern's description. On /waf-test/test only, " (Connection failed - possibly blocked)" is appended when the request errored.
+          description: The pattern's description.
     URIBlockWithHost:
       type: object
       description: A host's URI block configuration with its proxy host's identity attached, as returned by GET /uri-blocks.
@@ -19717,7 +20766,7 @@ components:
           description: 'Per-host failure messages, each formatted as "<host_id>: <error>". Omitted entirely when there were none.'
     UpstreamHealthStatus:
       type: object
-      description: Health snapshot of one upstream pool, computed at request time from stored server state.
+      description: What the servers of one upstream pool did when asked by this request.
       properties:
         upstream_id:
           type: string
@@ -19726,17 +20775,17 @@ components:
           type: string
         is_healthy:
           type: boolean
-          description: The pool's own stored health flag, not derived from the per-server counts.
+          description: At least one server is healthy. nginx passes over the others.
         healthy_count:
           type: integer
-          description: Servers with `is_healthy` true and `is_down` false.
+          description: Servers with `is_healthy` true.
         unhealthy_count:
           type: integer
           description: All remaining servers.
         last_check_at:
           type: string
           format: date-time
-          description: Omitted when the pool has never been checked.
+          description: Omitted when no server could be checked.
         servers:
           type: array
           items:
@@ -19751,6 +20800,7 @@ components:
           type: integer
         is_healthy:
           type: boolean
+          description: The server takes connections. Always false with `is_down`, always true on a UDP host.
         is_backup:
           type: boolean
           description: Server is configured as a backup and only receives traffic when the primaries are down.
@@ -19760,10 +20810,10 @@ components:
         last_check_at:
           type: string
           format: date-time
-          description: Omitted when never checked.
+          description: Omitted when the server was not tried.
         last_error:
           type: string
-          description: Omitted when empty.
+          description: Why the server is not healthy. Omitted when it is, or was not tried.
         response_time_ms:
           type: integer
           format: int64
@@ -21015,9 +22065,9 @@ components:
         A reusable external ForwardAuth verifier that proxy hosts reference to gate
         traffic through nginx `auth_request` (#179).
 
-        NOTHING in this object is masked on read. `config.request_headers[].value`
-        is the field that typically carries a shared secret or API key for the
-        verifier and it is returned verbatim, as is the resolved `provider_url`.
+        `config.request_headers[].value` typically carries a shared secret or API key
+        for the verifier. It is written only: reads return `********`, and an update
+        that sends `********` keeps the stored value.
       properties:
         id:
           type: string

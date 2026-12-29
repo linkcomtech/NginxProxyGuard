@@ -29,6 +29,7 @@ const wafMode = (h: ProxyHost) => h.waf_effective?.mode ?? h.waf_mode;
 
 function ResultBadge({ result }: { result: WAFTestResult }) {
   const { t } = useTranslation('waf');
+  if (result.error) return <Badge title={result.error}>{t(result.code === 'refuses_anyway' ? 'tester.result.unclear' : 'tester.result.noAnswer')}</Badge>;
   // Blocked is what the test hopes for; an attack that passes needs attention.
   return result.blocked ? (
     <Badge tone="success" dot>{t('tester.result.blocked', { code: result.status_code })}</Badge>
@@ -48,14 +49,15 @@ interface PatternRowProps {
 
 function PatternRow({ pattern, onTest, testing, disabled, disabledReason, result }: PatternRowProps) {
   const { t } = useTranslation('waf');
+  const name = t(`tester.attacks.${pattern.id}.name`, { defaultValue: pattern.description });
   return (
     <ListRow as="li" interactive={false} className="flex-wrap gap-x-4 gap-y-2">
       <div className="min-w-0 flex-1 basis-64">
         <div className="flex flex-wrap items-center gap-2">
-          <Badge>{pattern.category}</Badge>
+          <Badge>{t(`tester.attacks.${pattern.id}.kind`, { defaultValue: pattern.category })}</Badge>
           <span className="font-mono text-caption text-fg-subtle">{pattern.id}</span>
         </div>
-        <p className="mt-1 font-medium text-fg">{pattern.description}</p>
+        <p className="mt-1 font-medium text-fg">{name}</p>
       </div>
       <div className="flex shrink-0 items-center gap-3">
         {result && (
@@ -64,7 +66,7 @@ function PatternRow({ pattern, onTest, testing, disabled, disabledReason, result
             <span className="text-caption text-fg-subtle tabular-nums">{result.response_time_ms}ms</span>
           </>
         )}
-        <Button size="sm" onClick={onTest} loading={testing} disabled={disabled} title={disabledReason} aria-label={`${t('tester.patterns.test')}: ${pattern.description}`}>
+        <Button size="sm" onClick={onTest} loading={testing} disabled={disabled} title={disabledReason} aria-label={`${t('tester.patterns.test')}: ${name}`}>
           {testing ? t('tester.patterns.testing') : t('tester.patterns.test')}
         </Button>
       </div>
@@ -78,7 +80,8 @@ export function WAFTester() {
   const { can } = usePermissions();
   const canTest = can('waf:write');
   const noPermission = canTest ? undefined : t('common:noPermission');
-  const [targetUrl, setTargetUrl] = useState('https://npg-proxy');
+  // Empty: NPG's own nginx is asked for the host.
+  const [targetUrl, setTargetUrl] = useState('');
   const [hostHeader, setHostHeader] = useState('');
   const [selectedHostId, setSelectedHostId] = useState<string>('');
   const [results, setResults] = useState<Record<string, WAFTestResult>>({});
@@ -148,7 +151,9 @@ export function WAFTester() {
   const resultList = Object.values(results);
   const totalTests = resultList.length;
   const blockedCount = resultList.filter((r) => r.blocked).length;
-  const passedCount = totalTests - blockedCount;
+  const unanswered = resultList.filter((r) => r.error);
+  const passedCount = totalTests - blockedCount - unanswered.length;
+  const nothingToTest = !targetUrl && !hostHeader;
 
   const helpLabel = (label: string, helpKey: string) => (
     <span className="inline-flex items-center">
@@ -203,7 +208,7 @@ export function WAFTester() {
               type="text"
               value={targetUrl}
               onChange={(e) => setTargetUrl(e.target.value)}
-              placeholder="https://npg-proxy"
+              placeholder="https://app.example.com"
               spellCheck={false}
             />
           </Field>
@@ -249,7 +254,7 @@ export function WAFTester() {
             variant="primary"
             onClick={handleTestAll}
             loading={testAllMutation.isPending}
-            disabled={!canTest || !targetUrl || !hostHeader}
+            disabled={!canTest || nothingToTest}
             title={noPermission}
           >
             {testAllMutation.isPending ? t('tester.testingAll') : t('tester.testAll')}
@@ -259,6 +264,12 @@ export function WAFTester() {
 
       {testError !== null && (
         <ErrorBanner title={t('tester.requestFailed')} detail={testError || undefined} onDismiss={() => setTestError(null)} />
+      )}
+
+      {unanswered.length > 0 && (
+        unanswered[0].code === 'refuses_anyway'
+          ? <ErrorBanner title={t('tester.refusesAnyway', { code: unanswered[0].status_code })} />
+          : <ErrorBanner title={t('tester.unreachable')} detail={targetUrl ? undefined : unanswered[0].error} />
       )}
 
       {/* Results Summary: plain numbers, the tone sits on each result badge */}
@@ -290,7 +301,7 @@ export function WAFTester() {
                 pattern={pattern}
                 onTest={() => handleTest(pattern.id)}
                 testing={testingId === pattern.id || testAllMutation.isPending}
-                disabled={!canTest}
+                disabled={!canTest || nothingToTest}
                 disabledReason={noPermission}
                 result={results[pattern.id]}
               />

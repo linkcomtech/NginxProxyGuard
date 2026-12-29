@@ -28,8 +28,9 @@ export function CertificateLogModal({ isOpen = true, certificateId, onClose, onC
   const logContainerRef = useRef<HTMLDivElement>(null)
   const pollIntervalRef = useRef<number | null>(null)
 
+  const loadFailed = error !== null
   // Only allow closing (ESC / backdrop / button) once the operation finished.
-  const canClose = isComplete || !!error
+  const canClose = isComplete || loadFailed
   const handleClose = () => {
     if (canClose) onClose()
   }
@@ -61,7 +62,7 @@ export function CertificateLogModal({ isOpen = true, certificateId, onClose, onC
           onComplete?.(response.status === 'issued')
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to fetch logs')
+        setError(err instanceof Error ? err.message : '')
       }
     }
 
@@ -94,7 +95,7 @@ export function CertificateLogModal({ isOpen = true, certificateId, onClose, onC
 
   // The footer line follows the outcome, never claims success for a failed job.
   const failed = isComplete && status !== 'issued'
-  const outcome = error
+  const outcome = loadFailed
     ? t('certificates:issuance.logsUnavailable')
     : !isComplete
       ? t(`certificates:${kind}.inProgress`)
@@ -116,9 +117,9 @@ export function CertificateLogModal({ isOpen = true, certificateId, onClose, onC
       )}
 
       <ModalBody variant="surface" className="pt-2.5">
-        {error && (
+        {loadFailed && (
           <Notice role="alert" tone="danger">
-            <span className="break-words">{error}</span>
+            <span className="break-words">{error || t('certificates:issuance.logsFailed')}</span>
           </Notice>
         )}
 
@@ -128,10 +129,10 @@ export function CertificateLogModal({ isOpen = true, certificateId, onClose, onC
           logs={logs}
           className="h-[min(26rem,55vh)]"
           empty={
-            !error && (
+            !loadFailed && (
               <div className="flex h-full flex-col items-center justify-center gap-2 font-sans text-sm text-fg-subtle">
                 <Spinner size={24} />
-                <p>{t('certificates:issuance.waiting', 'Waiting for logs...')}</p>
+                <p>{t('certificates:issuance.waiting')}</p>
               </div>
             )
           }
@@ -140,7 +141,7 @@ export function CertificateLogModal({ isOpen = true, certificateId, onClose, onC
             logs.length > 0 && (
               <div className="mt-2 flex items-center gap-2 font-sans text-caption text-fg-subtle">
                 <Spinner size={14} />
-                {t('certificates:issuance.processing', 'Processing...')}
+                {t('certificates:issuance.processing')}
               </div>
             )
           }
@@ -148,11 +149,11 @@ export function CertificateLogModal({ isOpen = true, certificateId, onClose, onC
       </ModalBody>
 
       <ModalFooter className="justify-between">
-        <p role="status" className={`min-w-0 flex-1 text-caption ${failed || error ? 'text-danger' : 'text-fg-subtle'}`}>
+        <p role="status" className={`min-w-0 flex-1 text-caption ${failed || loadFailed ? 'text-danger' : 'text-fg-subtle'}`}>
           {outcome}
         </p>
         <Button variant={canClose ? 'primary' : 'secondary'} onClick={onClose} disabled={!canClose}>
-          {canClose ? t('common:buttons.close') : t('certificates:issuance.pleaseWait', 'Please wait...')}
+          {canClose ? t('common:buttons.close') : t('certificates:issuance.pleaseWait')}
         </Button>
       </ModalFooter>
     </ModalShell>

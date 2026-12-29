@@ -199,7 +199,7 @@ func (h *SecurityHandler) UpsertUpstream(c echo.Context) error {
 	}
 
 	upstream, err := h.securityService.UpsertUpstream(c.Request().Context(), proxyHostID, &req)
-	if err != nil {
+	if err != nil && upstream == nil {
 		if errors.Is(err, model.ErrUpstreamNameTaken) {
 			return conflictError(c, err.Error())
 		}
@@ -219,6 +219,9 @@ func (h *SecurityHandler) UpsertUpstream(c echo.Context) error {
 		"health_check": upstream.HealthCheckEnabled,
 		"server_count": len(upstream.Servers),
 	})
+	if err != nil { // stored, not applied
+		return internalError(c, "apply the backends", err)
+	}
 
 	return c.JSON(http.StatusOK, upstream)
 }
@@ -507,6 +510,9 @@ func (h *SecurityHandler) UpdateGlobalWAF(c echo.Context) error {
 	if err != nil {
 		if reloadRefused(err) {
 			h.audit.LogGlobalWAFUpdate(service.ContextWithAudit(c.Request().Context(), c))
+		}
+		if refused, ok := protectionRefused(err); ok {
+			return c.JSON(http.StatusUnprocessableEntity, refused)
 		}
 		return internalError(c, "update global WAF", err)
 	}

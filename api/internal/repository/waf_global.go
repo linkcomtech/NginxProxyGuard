@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	"nginx-proxy-guard/internal/model"
 )
@@ -67,7 +68,9 @@ func (r *GlobalWAFRepository) Upsert(ctx context.Context, req *model.UpdateGloba
 	} else {
 		_, err = r.db.ExecContext(ctx, `
 			UPDATE global_waf
-			SET enabled=$1, mode=$2, paranoia_level=$3, anomaly_threshold=$4, updated_at=NOW()
+			SET enabled=$1, mode=$2, paranoia_level=$3, anomaly_threshold=$4, updated_at=NOW(),
+				waf_since = CASE WHEN (enabled, mode, paranoia_level, anomaly_threshold)
+					IS DISTINCT FROM ($1::boolean, $2::varchar, $3::integer, $4::integer) THEN now() ELSE waf_since END
 			WHERE id=$5
 		`, cur.Enabled, cur.Mode, cur.ParanoiaLevel, cur.AnomalyThreshold, cur.ID)
 	}
@@ -75,4 +78,29 @@ func (r *GlobalWAFRepository) Upsert(ctx context.Context, req *model.UpdateGloba
 		return nil, err
 	}
 	return r.GetGlobal(ctx)
+}
+
+// Snapshot returns a function that puts the default back as it is now: the same
+// values, running since the same time, or none.
+func (r *GlobalWAFRepository) Snapshot(ctx context.Context) (func(context.Context) error, error) {
+	var id, mode string
+	var enabled bool
+	var level, score int
+	var updated, since time.Time
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, enabled, mode, paranoia_level, anomaly_threshold, updated_at, waf_since FROM global_waf LIMIT 1`,
+	).Scan(&id, &enabled, &mode, &level, &score, &updated, &since)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	return func(ctx context.Context) error {
+		if id == "" {
+			_, err := r.db.ExecContext(ctx, `DELETE FROM global_waf`)
+			return err
+		}
+		_, err := r.db.ExecContext(ctx, `
+			UPDATE global_waf SET enabled = $2, mode = $3, paranoia_level = $4, anomaly_threshold = $5, updated_at = $6, waf_since = $7 WHERE id = $1`,
+			id, enabled, mode, level, score, updated, since)
+		return err
+	}, nil
 }

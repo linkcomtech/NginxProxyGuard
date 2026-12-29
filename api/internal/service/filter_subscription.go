@@ -3,6 +3,8 @@ package service
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,9 +14,12 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"nginx-proxy-guard/internal/config"
 	"nginx-proxy-guard/internal/model"
+	"nginx-proxy-guard/internal/nginx"
+	"nginx-proxy-guard/internal/redact"
 	"nginx-proxy-guard/internal/repository"
 )
 
@@ -180,7 +185,7 @@ func (s *FilterSubscriptionService) Create(ctx context.Context, req *model.Creat
 		name = listName
 	}
 	if name == "" {
-		name = req.URL
+		name = nameFromURL(req.URL)
 	}
 
 	// Determine type
@@ -208,24 +213,8 @@ func (s *FilterSubscriptionService) Create(ctx context.Context, req *model.Creat
 		refreshValue = "24h"
 	}
 
-	// Validate refresh_type
-	validRefreshTypes := map[string]bool{"interval": true, "daily": true, "cron": true}
-	if !validRefreshTypes[refreshType] {
-		return nil, fmt.Errorf("invalid refresh_type: must be interval, daily, or cron")
-	}
-
-	// Validate refresh_value based on type
-	switch refreshType {
-	case "interval":
-		validIntervals := map[string]bool{"6h": true, "12h": true, "24h": true, "48h": true}
-		if !validIntervals[refreshValue] {
-			return nil, fmt.Errorf("invalid interval: must be 6h, 12h, 24h, or 48h")
-		}
-	case "daily":
-		parts := strings.Split(refreshValue, ":")
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid daily value: must be HH:MM format")
-		}
+	if err := validateRefreshSchedule(refreshType, refreshValue); err != nil {
+		return nil, err
 	}
 
 	sub := &model.FilterSubscription{
@@ -262,13 +251,53 @@ func (s *FilterSubscriptionService) Create(ctx context.Context, req *model.Creat
 	}
 
 	// Trigger async nginx reload
-	s.triggerNginxReload()
+	s.triggerNginxReload(true)
 
 	return created, nil
 }
 
+func validateRefreshSchedule(refreshType, refreshValue string) error {
+	switch refreshType {
+	case "interval":
+		validIntervals := map[string]bool{"6h": true, "12h": true, "24h": true, "48h": true}
+		if !validIntervals[refreshValue] {
+			return fmt.Errorf("invalid interval: must be 6h, 12h, 24h, or 48h")
+		}
+	case "daily":
+		if _, err := time.Parse("15:04", refreshValue); err != nil {
+			return fmt.Errorf("invalid daily value: must be HH:MM format")
+		}
+	case "cron":
+		if _, err := model.ParseBackupSchedule(refreshValue); err != nil || strings.TrimSpace(refreshValue) == "" {
+			return fmt.Errorf("invalid cron value: use five fields (minute hour day month weekday, Sunday is 0), e.g. 0 4 * * *")
+		}
+	default:
+		return fmt.Errorf("invalid refresh_type: must be interval, daily, or cron")
+	}
+	return nil
+}
+
 // Update updates a filter subscription
 func (s *FilterSubscriptionService) Update(ctx context.Context, id string, req *model.UpdateFilterSubscriptionRequest) (*model.FilterSubscription, error) {
+	if req.RefreshType != nil || req.RefreshValue != nil {
+		current, err := s.repo.GetByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if current != nil {
+			refreshType, refreshValue := current.RefreshType, current.RefreshValue
+			if req.RefreshType != nil {
+				refreshType = *req.RefreshType
+			}
+			if req.RefreshValue != nil {
+				refreshValue = *req.RefreshValue
+			}
+			if err := validateRefreshSchedule(refreshType, refreshValue); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	updated, err := s.repo.Update(ctx, id, req)
 	if err != nil {
 		return nil, err
@@ -276,7 +305,7 @@ func (s *FilterSubscriptionService) Update(ctx context.Context, id string, req *
 
 	// If enabled state or exclude_private_ips changed, trigger nginx reload
 	if req.Enabled != nil || req.ExcludePrivateIPs != nil {
-		s.triggerNginxReload()
+		s.triggerNginxReload(req.Enabled != nil)
 	}
 
 	return updated, nil
@@ -287,8 +316,15 @@ func (s *FilterSubscriptionService) Delete(ctx context.Context, id string) error
 	if err := s.repo.Delete(ctx, id); err != nil {
 		return err
 	}
-	s.triggerNginxReload()
+	s.triggerNginxReload(true)
 	return nil
+}
+
+// nameFromURL names a list by its address, without the key that may be in it:
+// everyone who may look sees the name.
+func nameFromURL(raw string) string {
+	name, _, _ := strings.Cut(redact.Keys(raw), "?")
+	return name
 }
 
 // Refresh re-fetches a subscription and updates entries
@@ -350,7 +386,7 @@ func (s *FilterSubscriptionService) Refresh(ctx context.Context, id string) (*mo
 	}
 
 	// Trigger async nginx reload
-	s.triggerNginxReload()
+	s.triggerNginxReload(false)
 
 	// Return updated subscription
 	sub, _ = s.repo.GetByID(ctx, id)
@@ -360,11 +396,6 @@ func (s *FilterSubscriptionService) Refresh(ctx context.Context, id string) (*mo
 // GetEntries returns entries for a subscription
 func (s *FilterSubscriptionService) GetEntries(ctx context.Context, subscriptionID string) ([]model.FilterSubscriptionEntry, error) {
 	return s.repo.GetEntries(ctx, subscriptionID)
-}
-
-// GetEntriesForHost returns entries applicable to a specific host
-func (s *FilterSubscriptionService) GetEntriesForHost(ctx context.Context, hostID, filterType string) ([]model.FilterSubscriptionEntry, error) {
-	return s.repo.GetEntriesForHost(ctx, hostID, filterType)
 }
 
 // ListExclusions returns host exclusions for a subscription
@@ -377,7 +408,7 @@ func (s *FilterSubscriptionService) AddExclusion(ctx context.Context, subscripti
 	if err := s.repo.AddExclusion(ctx, subscriptionID, hostID); err != nil {
 		return err
 	}
-	s.triggerNginxReload()
+	s.triggerNginxReload(true)
 	return nil
 }
 
@@ -386,7 +417,7 @@ func (s *FilterSubscriptionService) RemoveExclusion(ctx context.Context, subscri
 	if err := s.repo.RemoveExclusion(ctx, subscriptionID, hostID); err != nil {
 		return err
 	}
-	s.triggerNginxReload()
+	s.triggerNginxReload(true)
 	return nil
 }
 
@@ -400,7 +431,7 @@ func (s *FilterSubscriptionService) AddEntryExclusion(ctx context.Context, subsc
 	if err := s.repo.AddEntryExclusion(ctx, subscriptionID, value); err != nil {
 		return err
 	}
-	s.triggerNginxReload()
+	s.triggerNginxReload(false)
 	return nil
 }
 
@@ -409,7 +440,7 @@ func (s *FilterSubscriptionService) RemoveEntryExclusion(ctx context.Context, su
 	if err := s.repo.RemoveEntryExclusion(ctx, subscriptionID, value); err != nil {
 		return err
 	}
-	s.triggerNginxReload()
+	s.triggerNginxReload(false)
 	return nil
 }
 
@@ -500,7 +531,7 @@ func (s *FilterSubscriptionService) GetEnabledSubscriptions(ctx context.Context)
 func (s *FilterSubscriptionService) fetchAndParse(ctx context.Context, fetchURL string) ([]model.FilterSubscriptionEntry, string, string, string, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
 	if err != nil {
-		return nil, "", "", "", "", fmt.Errorf("failed to create request: %w", err)
+		return nil, "", "", "", "", fmt.Errorf("failed to create request: %s", redact.Addresses(err.Error()))
 	}
 	req.Header.Set("User-Agent", "NginxProxyGuard/"+config.AppVersion)
 
@@ -508,8 +539,9 @@ func (s *FilterSubscriptionService) fetchAndParse(ctx context.Context, fetchURL 
 	if err != nil {
 		// The subscription URL is caller input, so a transport failure is the
 		// caller's to fix — the sentinel makes the handler answer 400 instead
-		// of labelling it "a database error" (#270).
-		return nil, "", "", "", "", fmt.Errorf("%w: could not fetch the list URL: %v", model.ErrInvalidInput, err)
+		// of labelling it "a database error" (#270). A failed refresh is
+		// stored, logged and shown, so the text goes without the key.
+		return nil, "", "", "", "", fmt.Errorf("%w: could not fetch the list URL: %s", model.ErrInvalidInput, redact.Addresses(err.Error()))
 	}
 	defer resp.Body.Close()
 
@@ -785,7 +817,11 @@ func isPrivateIPOrCIDR(value string) bool {
 // triggerNginxReload regenerates shared filter subscription config files and triggers nginx reload.
 // Instead of regenerating ALL host configs (which duplicated 50k+ entries per host),
 // this writes two shared files (filter_sub_ips.conf, filter_sub_uas.conf) and reloads once.
-func (s *FilterSubscriptionService) triggerNginxReload() {
+//
+// hostsChanged says the change may add the lists to a host or take them away
+// (a subscription switched on or off, a host excluded). A host's config checks
+// the lists only if it was rendered for that, so all of them are rendered again.
+func (s *FilterSubscriptionService) triggerNginxReload(hostsChanged bool) {
 	if s.nginxManager == nil {
 		return
 	}
@@ -804,6 +840,11 @@ func (s *FilterSubscriptionService) triggerNginxReload() {
 			return
 		}
 
+		if hostsChanged && s.proxyHostService != nil {
+			s.proxyHostService.RequestHostRefresh("") // reloads nginx too
+			return
+		}
+
 		// Request single debounced reload
 		if s.nginxReloader != nil {
 			s.nginxReloader.RequestReload(ctx)
@@ -811,63 +852,94 @@ func (s *FilterSubscriptionService) triggerNginxReload() {
 	}()
 }
 
-// regenerateSharedConfigs fetches all enabled filter entries and writes the shared config files.
+// regenerateSharedConfigs writes the shared list files: one with every enabled
+// subscription, and one for each set of subscriptions some host leaves out.
 func (s *FilterSubscriptionService) regenerateSharedConfigs(ctx context.Context) error {
-	// Fetch all IP and CIDR entries from enabled subscriptions
-	ips, err := s.repo.GetAllEnabledEntriesByType(ctx, "ip")
-	if err != nil {
-		return fmt.Errorf("failed to get IP entries: %w", err)
-	}
-	cidrs, err := s.repo.GetAllEnabledEntriesByType(ctx, "cidr")
-	if err != nil {
-		return fmt.Errorf("failed to get CIDR entries: %w", err)
-	}
-
-	// Merge IPs and CIDRs, deduplicating
-	seen := make(map[string]bool, len(ips)+len(cidrs))
-	var allIPs []string
-	for _, ip := range ips {
-		if !seen[ip] {
-			seen[ip] = true
-			allIPs = append(allIPs, ip)
-		}
-	}
-	for _, cidr := range cidrs {
-		if !seen[cidr] {
-			seen[cidr] = true
-			allIPs = append(allIPs, cidr)
-		}
-	}
-
-	// Filter out private IPs if any enabled subscription has exclude_private_ips=true
-	hasExcludePrivate, err := s.repo.HasExcludePrivateIPsEnabled(ctx)
+	excludePrivate, err := s.repo.HasExcludePrivateIPsEnabled(ctx)
 	if err != nil {
 		log.Printf("[FilterSubscription] Warning: failed to check exclude_private_ips: %v", err)
 	}
-	if hasExcludePrivate {
-		filteredIPs := make([]string, 0, len(allIPs))
-		for _, ipStr := range allIPs {
-			if isPrivateIPOrCIDR(ipStr) {
-				continue
-			}
-			filteredIPs = append(filteredIPs, ipStr)
-		}
-		allIPs = filteredIPs
-	}
-
-	// Fetch all UA entries
-	uas, err := s.repo.GetAllEnabledEntriesByType(ctx, "user_agent")
+	ips, uas, err := collectEntries(func(entryType string) ([]string, error) {
+		return s.repo.GetAllEnabledEntriesByType(ctx, entryType)
+	}, excludePrivate)
 	if err != nil {
-		return fmt.Errorf("failed to get UA entries: %w", err)
+		return err
 	}
 
-	// Generate shared config files
-	if err := s.nginxManager.GenerateFilterSubscriptionConfigs(ctx, allIPs, uas); err != nil {
+	enabled, err := s.repo.CountEnabledSubscriptions(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to count enabled subscriptions: %w", err)
+	}
+	excludedSets, err := s.repo.ListExclusionSets(ctx)
+	if err != nil {
+		return err
+	}
+	var sets []nginx.FilterSubscriptionSet
+	for _, excluded := range excludedSets {
+		if len(excluded) >= enabled {
+			continue // such a host uses no list at all
+		}
+		set := nginx.FilterSubscriptionSet{Key: filterSetKey(excluded)}
+		set.IPs, set.UserAgents, err = collectEntries(func(entryType string) ([]string, error) {
+			return s.repo.GetEntriesWithout(ctx, excluded, entryType)
+		}, excludePrivate)
+		if err != nil {
+			return err
+		}
+		sets = append(sets, set)
+	}
+
+	if err := s.nginxManager.GenerateFilterSubscriptionConfigs(ctx, ips, uas, sets); err != nil {
 		return fmt.Errorf("failed to generate shared filter configs: %w", err)
 	}
 
-	log.Printf("[FilterSubscription] Shared configs regenerated: %d IPs/CIDRs, %d UAs", len(allIPs), len(uas))
+	log.Printf("[FilterSubscription] Shared configs regenerated: %d IPs/CIDRs, %d UAs, %d host-specific sets", len(ips), len(uas), len(sets))
 	return nil
+}
+
+// filterSetKey names the lists without the given subscriptions. The IDs come in a fixed order.
+func filterSetKey(excluded []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(excluded, ",")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// collectEntries reads the entries of every type and leaves out what nginx
+// would refuse. A list can change its type at the source, and a backup carries
+// entries unchecked; one of them must not hold back all the others.
+func collectEntries(get func(entryType string) ([]string, error), excludePrivate bool) (ips, uas []string, err error) {
+	seen := map[string]bool{}
+	skipped := 0
+	for _, entryType := range []string{"ip", "cidr"} {
+		values, err := get(entryType)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get %s entries: %w", entryType, err)
+		}
+		for _, v := range values {
+			switch {
+			case !isValidIPOrCIDR(v):
+				skipped++
+			case seen[v] || excludePrivate && isPrivateIPOrCIDR(v):
+			default:
+				seen[v] = true
+				ips = append(ips, v)
+			}
+		}
+	}
+	values, err := get("user_agent")
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get UA entries: %w", err)
+	}
+	for _, v := range values {
+		if !validateEntryValue("user_agent", v) {
+			skipped++
+			continue
+		}
+		uas = append(uas, v)
+	}
+	if skipped > 0 {
+		log.Printf("[FilterSubscription] Left out %d entries that do not match the type of their list", skipped)
+	}
+	return ips, uas, nil
 }
 
 // RegenerateSharedConfigs is a public method for regenerating shared config files.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 
 	"nginx-proxy-guard/internal/config"
 	"nginx-proxy-guard/internal/metrics"
@@ -32,6 +33,8 @@ type NginxManager interface {
 	RemoveConfigAndReload(ctx context.Context, host *model.ProxyHost) error
 	// Bulk atomic regeneration: one lock, snapshot + rollback on nginx -t failure
 	RegenerateConfigsAtomic(ctx context.Context, renders []nginx.HostConfigRender, reload bool) error
+	// Same, for renders built under the lock
+	RegenerateConfigsAtomicFunc(ctx context.Context, build func(context.Context) []nginx.HostConfigRender, reload bool) error
 	// Same, but additionally renders redirect host configs under the same lock
 	// (certificate fan-out: redirect host configs embed certificate paths too)
 	RegenerateConfigsAtomicWithRedirects(ctx context.Context, renders []nginx.HostConfigRender, redirectHosts []*model.RedirectHost, reload bool) error
@@ -40,7 +43,7 @@ type NginxManager interface {
 	// expected-filename set reflects hosts created during the sync (TOCTOU).
 	RemoveOrphanedHostConfigs(ctx context.Context, fetchEnabled func(context.Context) ([]model.ProxyHost, error)) []string
 	// Filter subscription shared config generation
-	GenerateFilterSubscriptionConfigs(ctx context.Context, ips []string, uas []string) error
+	GenerateFilterSubscriptionConfigs(ctx context.Context, ips []string, uas []string, sets []nginx.FilterSubscriptionSet) error
 }
 
 // CertificateCreator is an interface for creating certificates (used to avoid circular dependency)
@@ -66,6 +69,7 @@ type ddnsSyncer interface {
 }
 
 type ProxyHostService struct {
+	hostRefresh            hostRefreshQueue // see RequestHostRefresh
 	repo                   *repository.ProxyHostRepository
 	wafRepo                *repository.WAFRepository
 	accessListRepo         *repository.AccessListRepository
@@ -98,6 +102,7 @@ type ProxyHostService struct {
 	containerResolver      ContainerResolver          // Optional: resolves docker container name → IP (#150)
 	redirectHostRepo       redirectHostsByCertificate // Optional: certificate fan-out to redirect hosts (wired in bootstrap)
 	dns                    dnsScopeSyncer             // Optional: DNS entry service, for a clone's domain names (SetDNSEntries, #320)
+	addMu                  sync.Mutex                 // one new host at a time: its domains are checked and taken in one step
 }
 
 func NewProxyHostService(
@@ -225,7 +230,21 @@ func (s *ProxyHostService) applyContainerTarget(ctx context.Context, containerNa
 	return ip, nil
 }
 
+// validateForwardScheme refuses what can be no scheme: it is written into the
+// host's nginx config.
+func validateForwardScheme(scheme string) error {
+	for _, c := range scheme {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return fmt.Errorf("invalid forward_scheme: %q", scheme)
+		}
+	}
+	return nil
+}
+
 func normalizeCreateProxyHostRequest(req *model.CreateProxyHostRequest) error {
+	if err := validateForwardScheme(req.ForwardScheme); err != nil {
+		return err
+	}
 	tags, err := model.NormalizeTags(req.Tags)
 	if err != nil {
 		return err
@@ -372,6 +391,12 @@ func applyUpdateCandidate(existing *model.ProxyHost, req *model.UpdateProxyHostR
 	}
 	if req.AuthBypassPaths != nil {
 		candidate.AuthBypassPaths = req.AuthBypassPaths
+	}
+	sent := []*string{req.ClientMaxBodySize, req.ProxyMaxTempFileSize, req.ProxyBuffering, req.ProxyRequestBuffering, req.CacheTTL, req.WAFMode}
+	for i, v := range candidate.NginxWords() {
+		if sent[i] != nil {
+			*v.Value = *sent[i]
+		}
 	}
 	return candidate
 }
@@ -595,6 +620,14 @@ func (s *ProxyHostService) prepareUpdateProxyHostRequest(ctx context.Context, id
 	if err != nil {
 		return "", nil, err
 	}
+	stored := existingHost.NginxWords()
+	for i, v := range candidate.NginxWords() {
+		if *v.Value != *stored[i].Value {
+			if err := model.ValidateNginxWord(v.Name, *v.Value); err != nil {
+				return "", nil, err
+			}
+		}
+	}
 
 	// Resolve container-name target to its current IP before persisting (#150).
 	// Only fires when a non-empty container name is supplied; otherwise
@@ -625,6 +658,9 @@ func (s *ProxyHostService) prepareUpdateProxyHostRequest(ctx context.Context, id
 			return "", nil, fmt.Errorf("invalid proxy name format: %s", domain)
 		}
 	}
+	if err := validateForwardScheme(req.ForwardScheme); err != nil {
+		return "", nil, err
+	}
 	// Container-name targets resolve forward_host server-side, so the candidate
 	// value is already a resolved IP; validating it here is still correct. Only
 	// skip validation when no forward_host is set on a container target (the
@@ -654,12 +690,8 @@ func (s *ProxyHostService) prepareUpdateProxyHostRequest(ctx context.Context, id
 	}
 
 	if len(req.DomainNames) > 0 {
-		existingDomains, err := s.repo.CheckDomainExists(ctx, req.DomainNames, id)
-		if err != nil {
-			return "", nil, fmt.Errorf("failed to check domain existence: %w", err)
-		}
-		if len(existingDomains) > 0 {
-			return "", nil, fmt.Errorf("domain(s) already exist: %v", existingDomains)
+		if err := s.checkDomainsFree(ctx, req.DomainNames, existingHost); err != nil {
+			return "", nil, err
 		}
 	}
 
@@ -698,6 +730,12 @@ func (s *ProxyHostService) prepareUpdateProxyHostRequest(ctx context.Context, id
 // running nginx refuses the reload (nginx.ErrReloadRejected), the host stays
 // saved and is returned together with the error.
 func (s *ProxyHostService) Create(ctx context.Context, req *model.CreateProxyHostRequest) (*model.ProxyHost, error) {
+	return s.create(ctx, req, true)
+}
+
+// create is Create; syncDDNS false leaves the first update of the host's
+// managed DNS records to the caller (syncDDNSNow).
+func (s *ProxyHostService) create(ctx context.Context, req *model.CreateProxyHostRequest, syncDDNS bool) (*model.ProxyHost, error) {
 	if err := normalizeCreateProxyHostRequest(req); err != nil {
 		return nil, err
 	}
@@ -719,6 +757,13 @@ func (s *ProxyHostService) Create(ctx context.Context, req *model.CreateProxyHos
 	if err := model.ValidateAdvancedConfig(req.AdvancedConfig); err != nil {
 		return nil, fmt.Errorf("invalid advanced config: %w", err)
 	}
+	sent := model.ProxyHost{ClientMaxBodySize: req.ClientMaxBodySize, ProxyMaxTempFileSize: req.ProxyMaxTempFileSize, ProxyBuffering: req.ProxyBuffering,
+		ProxyRequestBuffering: req.ProxyRequestBuffering, CacheTTL: req.CacheTTL, WAFMode: req.WAFMode}
+	for _, v := range sent.NginxWords() {
+		if err := model.ValidateNginxWord(v.Name, *v.Value); err != nil {
+			return nil, err
+		}
+	}
 
 	if req.ProxyType == model.ProxyTypeStream {
 		conflicts, err := s.repo.CheckStreamListenConflicts(ctx, req.DomainNames, req.StreamListenHost, req.StreamListenPort, req.StreamProtocol, req.StreamSSLPreread, "")
@@ -735,12 +780,8 @@ func (s *ProxyHostService) Create(ctx context.Context, req *model.CreateProxyHos
 		}
 
 		// Check for duplicate domains
-		existingDomains, err := s.repo.CheckDomainExists(ctx, req.DomainNames, "")
-		if err != nil {
-			return nil, fmt.Errorf("failed to check domain existence: %w", err)
-		}
-		if len(existingDomains) > 0 {
-			return nil, fmt.Errorf("domain(s) already exist: %v", existingDomains)
+		if err := s.checkDomainsFree(ctx, req.DomainNames, nil); err != nil {
+			return nil, err
 		}
 
 		// Validate certificate_id exists if provided
@@ -788,8 +829,17 @@ func (s *ProxyHostService) Create(ctx context.Context, req *model.CreateProxyHos
 		return nil, err
 	}
 
-	// Create in database
+	// Create in database. Two requests for one domain may both have passed the
+	// check above, while the address of a container was looked up.
+	s.addMu.Lock()
+	if model.NormalizeProxyType(req.ProxyType) != model.ProxyTypeStream {
+		if err := s.checkDomainsFree(ctx, req.DomainNames, nil); err != nil {
+			s.addMu.Unlock()
+			return nil, err
+		}
+	}
 	host, err := s.repo.Create(ctx, req)
+	s.addMu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create proxy host: %w", err)
 	}
@@ -829,7 +879,7 @@ func (s *ProxyHostService) Create(ctx context.Context, req *model.CreateProxyHos
 				// take, and is returned with the error so Clone can finish.
 				_ = s.repo.UpdateConfigStatus(ctx, host.ID, "error", err.Error())
 				metrics.NginxConfigStatus.WithLabelValues(host.ID).Set(0)
-				s.reconcileHostDDNS(ctx, host, true, false) // as below: the host is saved
+				s.reconcileHostDDNS(ctx, host, syncDDNS, false) // as below: the host is saved
 				return host, fmt.Errorf("failed to generate nginx config: %w", err)
 			}
 			// Rollback. Delete the DB row FIRST, then remove the config — same
@@ -856,9 +906,38 @@ func (s *ProxyHostService) Create(ctx context.Context, req *model.CreateProxyHos
 	// Sync managed DDNS records to the host's domains (#157). Graceful: never
 	// fails the create — the host has already been persisted + reloaded. A create
 	// has nothing to opt out of, so provider deletion never applies here.
-	s.reconcileHostDDNS(ctx, host, true, false)
+	s.reconcileHostDDNS(ctx, host, syncDDNS, false)
 
 	return host, nil
+}
+
+// DomainOwners returns the web and redirect hosts that answer to these names,
+// by lower-cased name.
+func (s *ProxyHostService) DomainOwners(ctx context.Context, names []string) (map[string]model.DomainOwner, error) {
+	return s.repo.DomainOwners(ctx, names)
+}
+
+// checkDomainsFree refuses names another host answers to. current is the host
+// that is being changed, nil for a new one.
+func (s *ProxyHostService) checkDomainsFree(ctx context.Context, names []string, current *model.ProxyHost) error {
+	var id string
+	var held []string
+	if current != nil {
+		id, held = current.ID, current.DomainNames
+	}
+	taken, err := s.repo.CheckDomainExists(ctx, names, id)
+	if err == nil && len(taken) == 0 {
+		var owners map[string]model.DomainOwner
+		owners, err = s.repo.DomainOwners(ctx, names)
+		taken = model.TakenDomains(names, held, owners)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to check domain existence: %w", err)
+	}
+	if len(taken) > 0 {
+		return fmt.Errorf("domain(s) already exist: %v", taken)
+	}
+	return nil
 }
 
 func (s *ProxyHostService) GetByID(ctx context.Context, id string) (*model.ProxyHost, error) {
@@ -870,6 +949,13 @@ func (s *ProxyHostService) GetByDomain(ctx context.Context, domain string) (*mod
 }
 
 func (s *ProxyHostService) List(ctx context.Context, page, perPage int, search, sortBy, sortOrder string, filter model.ProxyHostListFilter) (*model.ProxyHostListResponse, error) {
+	if filter.Protection != "" {
+		ids, err := s.hostsProtectedAs(ctx, filter.Protection, filter.DefaultHidden)
+		if err != nil {
+			return nil, err
+		}
+		filter.IDs = ids
+	}
 	hosts, total, err := s.repo.List(ctx, page, perPage, search, sortBy, sortOrder, filter)
 	if err != nil {
 		return nil, err

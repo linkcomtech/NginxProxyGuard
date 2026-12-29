@@ -23,6 +23,9 @@ type HostConfigRender struct {
 	// Remove removes this host's config files instead of generating them
 	// (disabled hosts).
 	Remove bool
+	// WAFOnly writes only the host's ModSecurity file: a rule was switched, and
+	// a host whose other settings nginx refuses must not keep it from the rest.
+	WAFOnly bool
 	// RemoveOldFilename optionally removes a stale config file whose name
 	// changed (domain rename) before nginx -t runs, preventing duplicate
 	// limit_req_zone errors.
@@ -124,7 +127,23 @@ func (m *Manager) RegenerateConfigsAtomicWithRedirects(ctx context.Context, rend
 	if len(renders) == 0 && len(redirectHosts) == 0 {
 		return nil
 	}
+	return m.regenerateAtomic(ctx, func(context.Context) []HostConfigRender { return renders }, redirectHosts, reload)
+}
+
+// RegenerateConfigsAtomicFunc is RegenerateConfigsAtomic for renders that are
+// built under the lock, by build. Nothing else can write a config between the
+// read and the write, so a render cannot undo a change made in the meantime.
+// build must not call the manager.
+func (m *Manager) RegenerateConfigsAtomicFunc(ctx context.Context, build func(context.Context) []HostConfigRender, reload bool) error {
+	return m.regenerateAtomic(ctx, build, nil, reload)
+}
+
+func (m *Manager) regenerateAtomic(ctx context.Context, build func(context.Context) []HostConfigRender, redirectHosts []*model.RedirectHost, reload bool) error {
 	return m.executeWithLock(ctx, func() error {
+		renders := build(ctx)
+		if len(renders) == 0 && len(redirectHosts) == 0 {
+			return nil
+		}
 		invalidRedirects := make(map[*model.RedirectHost]error)
 		for _, rh := range redirectHosts {
 			if rh.Enabled {
@@ -175,8 +194,10 @@ func (m *Manager) RegenerateConfigsAtomicWithRedirects(ctx context.Context, rend
 				continue
 			}
 
-			if err := m.GenerateConfigFull(ctx, r.Data); err != nil {
-				return rollback(fmt.Errorf("failed to generate config for host %s: %w", host.ID, err))
+			if !r.WAFOnly {
+				if err := m.GenerateConfigFull(ctx, r.Data); err != nil {
+					return rollback(fmt.Errorf("failed to generate config for host %s: %w", host.ID, err))
+				}
 			}
 
 			if host.WAFEnabled && !host.IsStream() {
@@ -240,7 +261,10 @@ func (m *Manager) RegenerateConfigsAtomicWithRedirects(ctx context.Context, rend
 // previous file when the test fails. Use this instead of calling
 // GenerateRedirectConfig + TestConfig + ReloadNginx separately — the split
 // form leaves an invalid config on disk when -t fails.
-func (m *Manager) GenerateRedirectConfigAndReload(ctx context.Context, host *model.RedirectHost) error {
+//
+// oldFilename is the file the host had before the change, or "". A new first
+// domain gives it another one, and the old file would go on redirecting.
+func (m *Manager) GenerateRedirectConfigAndReload(ctx context.Context, host *model.RedirectHost, oldFilename string) error {
 	return m.executeWithLock(ctx, func() error {
 		var validationErr error
 		if host.Enabled {
@@ -254,6 +278,15 @@ func (m *Manager) GenerateRedirectConfigAndReload(ctx context.Context, host *mod
 		// Never restore a stale unsafe config after an unrelated reload failure.
 		if validationErr == nil {
 			snap.capture(configFile)
+		}
+		if oldFilename != "" && oldFilename != filepath.Base(configFile) {
+			oldFile := filepath.Join(m.configPath, oldFilename)
+			if validationErr == nil {
+				snap.capture(oldFile)
+			}
+			if err := os.Remove(oldFile); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("failed to remove old redirect config file: %w", err)
+			}
 		}
 
 		rollback := func(cause error) error {

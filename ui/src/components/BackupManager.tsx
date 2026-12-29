@@ -9,6 +9,7 @@ import {
   getBackupStats,
   uploadAndRestoreBackup,
   UploadRestoreError,
+  type RestoreResult,
   getSystemSettings,
   updateSystemSettings,
   downloadBackup,
@@ -24,6 +25,8 @@ import { ResultNotice } from './settings/ResultNotice';
 import { useActionResult } from './settings/useActionResult';
 import { ApiError } from '../api/client';
 import { Button, ErrorBanner, IconPlus, PageHeader, Pagination, useConfirm } from './ui';
+import { UnsavedGuard } from './shell/UnsavedGuard';
+import { withEdit } from '../utils/withEdit';
 
 const PER_PAGE = 50;
 
@@ -59,6 +62,21 @@ export default function BackupManager() {
   const [actionMessage, setActionMessage, clearActionMessage] = useActionResult();
 
   const showActionMessage = (type: 'success' | 'error', text: string) => setActionMessage({ type, text });
+
+  // A restore can leave something out: a host nginx did not take, a file.
+  const showRestoreResult = (result: RestoreResult) => {
+    if (result.status === 'success') {
+      showActionMessage('success', t('backupManager.messages.restoreSuccess'));
+      return;
+    }
+    setActionMessage({
+      type: 'error',
+      text: result.status === 'partial'
+        ? t('backupManager.messages.restorePartial')
+        : t('backupManager.messages.restoreFailed', { error: result.message }),
+      details: result.nginx_config_error || result.nginx_reload_error,
+    });
+  };
 
   // Poll the backup list only while a backup is actively running (status
   // 'pending' or 'in_progress'). Idle admin sessions used to refetch every
@@ -109,7 +127,7 @@ export default function BackupManager() {
 
   const handleSettingsChange = (key: keyof UpdateSystemSettingsRequest, value: string | number | boolean | object) => {
     if (key === 'auto_backup_schedule') setScheduleError(null);
-    setEditedSettings((prev) => ({ ...prev, [key]: value }));
+    setEditedSettings((prev) => withEdit(prev, systemSettings, key, value));
   };
 
   const handleSettingsSave = () => {
@@ -156,10 +174,10 @@ export default function BackupManager() {
   const restoreMutation = useMutation({
     mutationFn: restoreBackup,
     onMutate: clearActionMessage,
-    onSuccess: () => {
+    onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['backups'] });
       queryClient.invalidateQueries({ queryKey: ['backupStats'] });
-      showActionMessage('success', t('backupManager.messages.restoreSuccess'));
+      showRestoreResult(result);
     },
     onError: (error: Error) => {
       showActionMessage('error', t('backupManager.messages.restoreFailed', { error: error.message }));
@@ -169,12 +187,12 @@ export default function BackupManager() {
   const uploadRestoreMutation = useMutation({
     mutationFn: uploadAndRestoreBackup,
     onMutate: clearActionMessage,
-    onSuccess: () => {
+    onSuccess: ({ result }) => {
       queryClient.invalidateQueries({ queryKey: ['backups'] });
       queryClient.invalidateQueries({ queryKey: ['backupStats'] });
       setShowUploadModal(false);
       setUploadFile(null);
-      showActionMessage('success', t('backupManager.messages.uploadSuccess'));
+      showRestoreResult(result);
     },
     onError: (error: Error) => {
       // nginx rejects an oversized archive with 413 before the API sees it, so the
@@ -292,7 +310,6 @@ export default function BackupManager() {
         totalBackups={stats?.total_backups || 0}
         totalSize={stats?.total_size || 0}
         lastBackup={stats?.last_backup}
-        retentionDays={stats?.retention_days}
       />
 
       {/* Backup List */}
@@ -318,6 +335,7 @@ export default function BackupManager() {
         />
       )}
 
+      <UnsavedGuard when={isSettingsModified && canWriteSettings} />
       {/* Auto Backup Settings */}
       {canReadSettings && (
         <BackupScheduleCard

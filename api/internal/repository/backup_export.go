@@ -58,6 +58,11 @@ func (r *BackupRepository) ExportAllData(ctx context.Context) (*model.ExportData
 	export.HostMaintenance = hostMaintenance
 	export.MaintenancePage = maintenancePage
 
+	// Export the hosts' outage alert switches
+	if export.HostMonitor, err = NewHostMonitorRepository(r.db).Alerts(ctx); err != nil {
+		return nil, fmt.Errorf("failed to export outage alert switches: %w", err)
+	}
+
 	// Export Redirect Hosts
 	redirectHosts, err := r.exportRedirectHosts(ctx)
 	if err != nil {
@@ -239,6 +244,13 @@ func (r *BackupRepository) ExportAllData(ctx context.Context) (*model.ExportData
 		return nil, fmt.Errorf("failed to export global challenge config: %w", err)
 	}
 	export.GlobalChallengeConfig = globalChallengeConfig
+
+	// Export Notification Channels
+	notificationChannels, err := r.exportNotificationChannels(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to export notification channels: %w", err)
+	}
+	export.NotificationChannels = notificationChannels
 
 	// Export Filter Subscriptions
 	filterSubscriptions, err := r.exportFilterSubscriptions(ctx)

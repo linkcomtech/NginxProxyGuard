@@ -6,6 +6,7 @@ import type {
   ProxyHostTestResult,
   ProxyHostListFilter,
   ProxyHostGroups,
+  ProxyHostPrecheck,
 } from '../types/proxy-host'
 import { apiGet, apiPost, apiPut, apiDelete } from './client'
 
@@ -45,6 +46,9 @@ export async function fetchProxyHosts(
   if (filter.enabled !== undefined) {
     params.append('enabled', String(filter.enabled))
   }
+  if (filter.protection) {
+    params.append('protection', filter.protection)
+  }
   return apiGet<ProxyHostListResponse>(
     `${API_BASE}/proxy-hosts?${params.toString()}`
   )
@@ -64,6 +68,16 @@ export async function createProxyHost(
   data: CreateProxyHostRequest
 ): Promise<ProxyHost> {
   return apiPost<ProxyHost>(`${API_BASE}/proxy-hosts`, data)
+}
+
+/** Whether the names are free, how they would get HTTPS, and whether the backend answers. Changes nothing. */
+export async function precheckProxyHost(data: { domain_names?: string[]; backend?: string }): Promise<ProxyHostPrecheck> {
+  return apiPost<ProxyHostPrecheck>(`${API_BASE}/proxy-hosts/precheck`, data)
+}
+
+/** Gets HTTPS for a host that has none, or tries again after a certificate failed. */
+export async function enableHostHTTPS(id: string, dnsProviderId?: string): Promise<ProxyHost> {
+  return apiPost<ProxyHost>(`${API_BASE}/proxy-hosts/${id}/https`, dnsProviderId ? { dns_provider_id: dnsProviderId } : {})
 }
 
 // ddnsRemoveProvider answers "also delete the managed DDNS records at the DNS
@@ -132,6 +146,7 @@ export interface CloneProxyHostRequest {
   stream_listen_host?: string
   stream_listen_port?: number
   stream_protocol?: string
+  auto_https?: boolean         // The clone gets HTTPS by itself, as a new host does
 }
 
 export async function toggleProxyHostFavorite(id: string): Promise<ProxyHost> {

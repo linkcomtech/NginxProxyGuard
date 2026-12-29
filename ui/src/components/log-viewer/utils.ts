@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import type { Log } from '../../types/log';
 
 // Debounce hook for search input
 export function useDebounce<T>(value: T, delay: number): T {
@@ -43,3 +44,14 @@ export function formatBytes(bytes: number): string {
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
+
+/** The path of the request alone: nginx matches a blocked path without the query string. */
+export const requestPath = (log: Log) => (log.request_uri ?? '').split('?')[0];
+
+/**
+ * A 403 NPG answered itself (no upstream) with no reason recorded: the user's own
+ * nginx configuration refused it, or the WAF did before v3.0.1 gave its blocks a
+ * reason in the access log.
+ */
+export const isUnrecordedBlock = (log: Log) =>
+  log.status_code === 403 && (!log.block_reason || log.block_reason === 'none') && !log.upstream_addr;

@@ -14,15 +14,19 @@ import {
 import { useLogQuery } from "./log-viewer/useLogQuery";
 import { LogToolbar } from "./log-viewer/LogToolbar";
 import { LogTable } from "./log-viewer/LogTable";
+import { ErrorBanner } from "./ui";
 import { TIME, formatDateTime } from '../utils/dateTime';
 
 interface LogViewerProps {
   logType?: "access" | "error" | "modsec" | "stream";
   defaultBlockReason?: BlockReason;
+  /** The access log as the list of what was blocked: its own name, and the reason first. */
+  blocked?: boolean;
 }
 
-export function LogViewer({ logType, defaultBlockReason }: LogViewerProps) {
-  const { i18n } = useTranslation("logs");
+export function LogViewer({ logType, defaultBlockReason: opensWith, blocked }: LogViewerProps) {
+  const defaultBlockReason = blocked ? "blocked" : opensWith;
+  const { t, i18n } = useTranslation("logs");
   const [selectedLog, setSelectedLog] = useState<Log | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showCollectionRules, setShowCollectionRules] = useState(false);
@@ -86,6 +90,10 @@ export function LogViewer({ logType, defaultBlockReason }: LogViewerProps) {
     <div className="space-y-4">
       <LogToolbar
         logType={logType}
+        blocked={blocked && {
+          reason: filter.block_reason,
+          onReason: (block_reason) => handleFilterChange({ ...filter, block_reason, bot_category: undefined }),
+        }}
         statsQuery={statsQuery}
         showVisualization={showVisualization}
         setShowVisualization={setShowVisualization}
@@ -126,9 +134,19 @@ export function LogViewer({ logType, defaultBlockReason }: LogViewerProps) {
         canReset={isFiltered}
       />
 
+      {/* The rows below are from before the failure. */}
+      {logsQuery.isError && logsQuery.data && (
+        <ErrorBanner
+          title={t("table.refreshFailed")}
+          detail={logsQuery.error.message}
+          onRetry={() => void logsQuery.refetch()}
+        />
+      )}
+
       {/* Log Table */}
       <LogTable
         logType={logType}
+        blocked={blocked}
         logsQuery={logsQuery}
         filter={filter}
         page={page}

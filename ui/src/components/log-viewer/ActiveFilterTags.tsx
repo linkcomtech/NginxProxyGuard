@@ -32,7 +32,7 @@ export function ActiveFilterTags({ filter, onRemove, onReset, canReset = false }
   if (filter.method) tags.push({ key: 'method', label: t('filters.method'), value: filter.method });
   if (filter.geo_country_code) tags.push({ key: 'geo_country_code', label: t('filters.country'), value: filter.geo_country_code });
   if (filter.status_codes?.length) tags.push({ key: 'status_codes', label: t('filters.statusCodes'), value: filter.status_codes.join(', ') });
-  if (filter.status_classes?.length) tags.push({ key: 'status_classes', label: t('filters.statusClass'), value: filter.status_classes.join(', ') });
+  if (filter.status_classes?.length) tags.push({ key: 'status_classes', label: t('filters.statusCodes'), value: filter.status_classes.join(', ') });
   if (filter.min_size) tags.push({ key: 'min_size', label: t('filters.minSize'), value: formatBytes(filter.min_size) });
   if (filter.max_size) tags.push({ key: 'max_size', label: t('filters.maxSize'), value: formatBytes(filter.max_size) });
   if (filter.min_request_time) tags.push({ key: 'min_request_time', label: t('filters.minRequestTime'), value: `>${filter.min_request_time}s` });
@@ -66,7 +66,16 @@ export function ActiveFilterTags({ filter, onRemove, onReset, canReset = false }
     };
     tags.push({ key: 'bot_category', label: t('filters.botCategory'), value: botCategoryLabels[filter.bot_category] || filter.bot_category });
   }
-  if (filter.sort_by && filter.sort_by !== 'timestamp') tags.push({ key: 'sort_by', label: t('filters.sortBy'), value: filter.sort_by });
+  if (filter.sort_by && filter.sort_by !== 'timestamp') {
+    const sortLabels: Record<string, string> = {
+      'body_bytes_sent': t('sort.size'),
+      'request_time': t('sort.requestTime'),
+      'status_code': t('sort.statusCode'),
+      'client_ip': t('sort.clientIp'),
+      'host': t('sort.host'),
+    };
+    tags.push({ key: 'sort_by', label: t('filters.sortBy'), value: sortLabels[filter.sort_by] || filter.sort_by });
+  }
 
   // Exclude filters (shown in the danger tone; the label says "exclude")
   if (filter.exclude_ips?.length) tags.push({ key: 'exclude_ips', label: t('filters.excludeIps'), value: filter.exclude_ips.join(', '), isExclude: true });

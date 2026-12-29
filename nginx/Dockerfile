@@ -2,12 +2,12 @@
 # Built from source for full control and latest features
 #
 # Versions (2026):
-# - nginx: 1.30.7 (stable with HTTP/3 QUIC support; fixes CVE-2026-123007 and
-#   CVE-2026-123633 HTTP/2, CVE-2026-121810 HTTP/3, CVE-2026-118899 request
-#   body over SSL, CVE-2026-123634 resolver, CVE-2026-125283 alias/try_files,
-#   CVE-2026-123640 ssl_preread, CVE-2026-120967 stream SSL, CVE-2026-113425 mail)
-# - ModSecurity: 3.0.15
-# - ModSecurity-nginx: 1.0.4
+# - nginx: 1.30.9 (stable with HTTP/3 QUIC support; fixes CVE-2026-137663
+#   request body, CVE-2026-141128 TLS 1.3 keepalive, CVE-2026-141135 HTTP/3 with
+#   OCSP, CVE-2026-141133 $document_root, CVE-2026-141138 mp4, CVE-2026-141132
+#   underscores_in_headers, CVE-2026-132779 ssl_early_data)
+# - ModSecurity: 3.0.19
+# - ModSecurity-nginx: 1.0.6
 # - OWASP CRS: 4.26.0
 #
 # References:
@@ -16,11 +16,11 @@
 # - https://github.com/owasp-modsecurity/ModSecurity-nginx
 # - https://github.com/coreruleset/coreruleset
 
-ARG NGINX_VERSION=1.30.7
-ARG MODSECURITY_VERSION=3.0.15
-ARG MODSECURITY_NGINX_VERSION=1.0.4
+ARG NGINX_VERSION=1.30.9
+ARG MODSECURITY_VERSION=3.0.19
+ARG MODSECURITY_NGINX_VERSION=1.0.6
 ARG OWASP_CRS_VERSION=4.26.0
-ARG CLOUDFLARED_VERSION=2026.10.5
+ARG CLOUDFLARED_VERSION=2026.12.2
 
 # =============================================================================
 # Stage 1: Build Stage
@@ -180,11 +180,23 @@ RUN echo "Downloading OWASP CRS ${OWASP_CRS_VERSION}..." \
     && echo "${OWASP_CRS_VERSION}" > /etc/nginx/owasp-crs/.npg-crs-version
 
 # =============================================================================
-# Stage 2: Runtime Stage
+# Stage 2: GeoIP updater
+# =============================================================================
+FROM golang:1.27.5-alpine AS geoip-builder
+
+# Build the pinned MaxMind CLI with a patched Go toolchain. The upstream
+# v7.0.1 archive embeds Go 1.22.1, independently of the API server.
+RUN CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" github.com/maxmind/geoipupdate/v7/cmd/geoipupdate@v7.0.1
+
+# =============================================================================
+# Stage 3: Runtime Stage
 # =============================================================================
 FROM alpine:3.25
 
 ARG TARGETARCH
+ARG NGINX_VERSION
+ARG MODSECURITY_VERSION
+ARG OWASP_CRS_VERSION
 
 LABEL maintainer="nginx-proxy-guard"
 LABEL description="nginx with HTTP/3, ModSecurity v3, and OWASP CRS"
@@ -192,8 +204,15 @@ LABEL nginx.version="${NGINX_VERSION}"
 LABEL modsecurity.version="${MODSECURITY_VERSION}"
 LABEL owasp-crs.version="${OWASP_CRS_VERSION}"
 
+# The nginx user is 101, as the files in the volumes of every install expect. It
+# comes before the packages: the upgrade of BusyBox adds a group that takes the
+# number if it is free.
+RUN addgroup -g 101 -S nginx \
+    && adduser -S -D -H -u 101 -h /var/cache/nginx -s /sbin/nologin -G nginx -g nginx nginx
+
 # Install runtime dependencies
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client \
+    && apk add --no-cache \
     # SSL/TLS
     openssl \
     # Runtime libraries
@@ -217,14 +236,7 @@ RUN apk add --no-cache \
     # Log rotation
     logrotate
 
-# Install geoipupdate from edge/testing repository
-RUN apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/testing geoipupdate || \
-    (echo "geoipupdate not available, installing manually..." && \
-     wget -q https://github.com/maxmind/geoipupdate/releases/download/v7.0.1/geoipupdate_7.0.1_linux_${TARGETARCH}.tar.gz && \
-     tar -xzf geoipupdate_7.0.1_linux_${TARGETARCH}.tar.gz && \
-     mv geoipupdate_7.0.1_linux_${TARGETARCH}/geoipupdate /usr/local/bin/ && \
-     chmod +x /usr/local/bin/geoipupdate && \
-     rm -rf geoipupdate_7.0.1_linux_${TARGETARCH}*)
+COPY --from=geoip-builder /go/bin/geoipupdate /usr/local/bin/geoipupdate
 
 # Cloudflare Tunnel connector (Phase 1 token mode). Static Go binary — runs on musl.
 # Supervised by docker-entrypoint.sh; idle (not started) until the api writes
@@ -235,10 +247,8 @@ RUN wget -q https://github.com/cloudflare/cloudflared/releases/download/${CLOUDF
     && chmod +x /usr/local/bin/cloudflared \
     && cloudflared --version
 
-# Create nginx user and directories
-RUN addgroup -g 101 -S nginx \
-    && adduser -S -D -H -u 101 -h /var/cache/nginx -s /sbin/nologin -G nginx -g nginx nginx \
-    && mkdir -p \
+# Create directories
+RUN mkdir -p \
         /etc/nginx/conf.d \
         /etc/nginx/stream.d \
         /etc/nginx/certs \
@@ -321,5 +331,8 @@ HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
     CMD curl -f http://localhost/health || exit 1
 
 # Start nginx via entrypoint (handles GeoIP updates)
-STOPSIGNAL SIGQUIT
+# SIGTERM closes what is open and is done at once. With SIGQUIT nginx takes no
+# new connection but waits for the open ones to end, and one web socket or
+# download is enough to keep every site away until Docker gives up after 10 s.
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["/scripts/docker-entrypoint.sh"]

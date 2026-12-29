@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"nginx-proxy-guard/internal/model"
+	"nginx-proxy-guard/internal/redact"
 	"nginx-proxy-guard/internal/repository"
 )
 
@@ -157,6 +159,15 @@ func (s *AuditService) LogProxyHostUpdate(ctx context.Context, domains []string,
 		domainStr = domains[0]
 	}
 	return s.logEntry(ctx, "proxy_host_updated", "proxy_host", "", domainStr, changes)
+}
+
+// LogProtectionChange logs a change of the protection of one or many hosts.
+func (s *AuditService) LogProtectionChange(ctx context.Context, names []string, details map[string]interface{}) error {
+	target := names[0]
+	if len(names) > 1 {
+		target = fmt.Sprintf("%s (+%d)", names[0], len(names)-1)
+	}
+	return s.logEntry(ctx, "protection_changed", "proxy_host", "", target, details)
 }
 
 // LogProxyHostDelete logs proxy host deletion
@@ -408,6 +419,12 @@ func (s *AuditService) LogBackupRestore(ctx context.Context, filename string, ex
 	return s.logEntry(ctx, "backup_restored", "backup", "", filename, details)
 }
 
+// LogBackupDownload logs that somebody took a backup, which holds private keys
+// and every stored credential.
+func (s *AuditService) LogBackupDownload(ctx context.Context, filename string) error {
+	return s.logEntry(ctx, "backup_downloaded", "backup", "", filename, nil)
+}
+
 // LogBackupDelete logs backup deletion
 func (s *AuditService) LogBackupDelete(ctx context.Context, filename string) error {
 	return s.logEntry(ctx, "backup_deleted", "backup", "", filename, nil)
@@ -426,6 +443,11 @@ func (s *AuditService) LogWAFDisabled(ctx context.Context, hostDomain string) er
 // LogWAFRulesUpdated logs WAF rules being updated
 func (s *AuditService) LogWAFRulesUpdated(ctx context.Context, hostDomain string, details map[string]interface{}) error {
 	return s.logEntry(ctx, "waf_rules_updated", "waf", "", hostDomain, details)
+}
+
+// LogExploitRulesUpdated logs a change of the exploit blocking rules or their exceptions
+func (s *AuditService) LogExploitRulesUpdated(ctx context.Context, hostDomain string, details map[string]interface{}) error {
+	return s.logEntry(ctx, "exploit_rules_updated", "exploit_rules", "", hostDomain, details)
 }
 
 // LogUserLogin logs user login
@@ -722,7 +744,7 @@ func (s *AuditService) LogIPsBulkUnbanned(ctx context.Context, count int64) erro
 // LogFilterSubscriptionCreated logs filter subscription creation
 func (s *AuditService) LogFilterSubscriptionCreated(ctx context.Context, name, url string) error {
 	return s.logEntry(ctx, "filter_subscription_created", "filter_subscription", "", name, map[string]interface{}{
-		"url": url,
+		"url": redact.Keys(url),
 	})
 }
 

@@ -1,6 +1,7 @@
 package acme
 
 import (
+	"cmp"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	legoacme "github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/challenge"
@@ -131,12 +134,18 @@ type Service struct {
 	webrootDir string
 }
 
-// NewService creates a new ACME service
+// DirectoryURLVariable names the environment variable with the directory of
+// another certificate authority.
+const DirectoryURLVariable = "ACME_DIRECTORY_URL"
+
+// NewService creates a new ACME service. ACME_DIRECTORY_URL replaces Let's
+// Encrypt with another ACME authority, such as one on the local network.
 func NewService(useStaging bool, certsDir string) *Service {
 	caURL := LetsEncryptProduction
 	if useStaging {
 		caURL = LetsEncryptStaging
 	}
+	caURL = cmp.Or(strings.TrimSpace(os.Getenv(DirectoryURLVariable)), caURL)
 
 	// Default webroot directory for HTTP-01 challenge
 	// Use path within nginx_data volume so both API and nginx containers can access it
@@ -178,6 +187,54 @@ func (s *Service) AccountMatchesDirectory(user *ACMEUser) bool {
 		return false
 	}
 	return accountURL.Host == dirURL.Host
+}
+
+// IsUnknownAccount reports whether the CA refused an order because it does not
+// know the account, or no longer accepts it.
+func IsUnknownAccount(err error) bool {
+	var problem *legoacme.ProblemDetails
+	if !errors.As(err, &problem) {
+		return false
+	}
+	if problem.Type == "urn:ietf:params:acme:error:accountDoesNotExist" {
+		return true
+	}
+	// "Account is not valid, has status ..." is the answer to a request, which
+	// lego names. The result of a failed check is "unauthorized" too, and holds
+	// the domain name, which may have the word in it.
+	return problem.Type == "urn:ietf:params:acme:error:unauthorized" && problem.URL != "" &&
+		strings.Contains(strings.ToLower(problem.Detail), "account is not valid")
+}
+
+// PubliclyTrusted reports whether a certificate, with the intermediates that
+// come with it, leads to an authority the system trusts.
+func PubliclyTrusted(certificatePEM, issuerPEM string) bool {
+	return trustedBy(nil, certificatePEM, issuerPEM)
+}
+
+func trustedBy(roots *x509.CertPool, certificatePEM, issuerPEM string) bool {
+	var leaf *x509.Certificate
+	between := x509.NewCertPool()
+	for rest := []byte(certificatePEM + "\n" + issuerPEM); ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		if leaf == nil {
+			leaf = cert
+		} else {
+			between.AddCert(cert)
+		}
+	}
+	if leaf == nil {
+		return false
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: between})
+	return err == nil
 }
 
 // CertificateResult contains the issued certificate data
@@ -256,7 +313,8 @@ func (s *Service) ObtainCertificateHTTP(email string, domains []string, existing
 
 	certificates, err := client.Certificate.Obtain(request)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to obtain certificate: %w", err)
+		// The account is registered now: the next try can use it.
+		return nil, user, fmt.Errorf("failed to obtain certificate: %w", err)
 	}
 
 	// Parse certificate to get expiry
@@ -348,7 +406,8 @@ func (s *Service) ObtainCertificate(email string, domains []string, provider *mo
 
 	certificates, err := client.Certificate.Obtain(request)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to obtain certificate: %w", err)
+		// The account is registered now: the next try can use it.
+		return nil, user, fmt.Errorf("failed to obtain certificate: %w", err)
 	}
 
 	// Parse certificate to get expiry

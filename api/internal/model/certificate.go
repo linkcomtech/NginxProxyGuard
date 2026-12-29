@@ -78,6 +78,9 @@ type Certificate struct {
 
 	// Joined data
 	DNSProvider *DNSProvider `json:"dns_provider,omitempty"`
+
+	// Test: issued by Let's Encrypt's test service (IsTestCertificate).
+	Test bool `json:"test,omitempty"`
 }
 
 // DaysUntilExpiry returns the number of days until the certificate expires
@@ -86,6 +89,35 @@ func (c *Certificate) DaysUntilExpiry() int {
 		return -1
 	}
 	return int(time.Until(*c.ExpiresAt).Hours() / 24)
+}
+
+// A certificate that could not be issued is ordered again after ten minutes,
+// then after twice as long each time up to six hours, for a week. Let's Encrypt
+// refuses a name after five failed checks within an hour.
+const (
+	certRetryFirst = 10 * time.Minute
+	certRetryMax   = 6 * time.Hour
+	certRetryFor   = 7 * 24 * time.Hour
+)
+
+// NextRetry returns when a certificate that was never issued is ordered again
+// by itself, nil when it is not.
+func (c *Certificate) NextRetry() *time.Time {
+	if c.Status != CertStatusError || c.Provider != CertProviderLetsEncrypt || c.IssuedAt != nil {
+		return nil
+	}
+	if c.RenewalAttemptedAt == nil {
+		return nil // ordered by a version that did not try again; a click does
+	}
+	last := c.CreatedAt
+	if c.RenewalAttemptedAt.After(last) {
+		last = *c.RenewalAttemptedAt
+	}
+	next := last.Add(min(max(last.Sub(c.CreatedAt), certRetryFirst), certRetryMax))
+	if next.Sub(c.CreatedAt) > certRetryFor {
+		return nil
+	}
+	return &next
 }
 
 // NeedsRenewal returns true if the certificate needs renewal (expires in 30 days or less)
@@ -139,6 +171,10 @@ type CertificateWithDetails struct {
 	// the delete guard counts both. Always a list, never null, so the panel
 	// can tell "nothing is using it" apart from "nobody looked" (#302).
 	LinkedHosts []CertificateLinkedHost `json:"linked_hosts"`
+	// ErrorCode is error_message as one of the codes of CertificateFailure;
+	// NextRetry is when a certificate that was never issued is ordered again by itself.
+	ErrorCode string     `json:"error_code,omitempty"`
+	NextRetry *time.Time `json:"next_retry,omitempty"`
 }
 
 // CertificateLinkedHost is one host that references a certificate. It is
@@ -168,12 +204,17 @@ type CertificateLinkedHost struct {
 
 // ToWithDetails converts Certificate to CertificateWithDetails
 func (c *Certificate) ToWithDetails() CertificateWithDetails {
-	return CertificateWithDetails{
+	details := CertificateWithDetails{
 		Certificate:     *c,
 		DaysUntilExpiry: c.DaysUntilExpiry(),
 		NeedsRenewal:    c.NeedsRenewal(),
 		LinkedHosts:     []CertificateLinkedHost{},
+		NextRetry:       c.NextRetry(),
 	}
+	if c.ErrorMessage != nil && *c.ErrorMessage != "" {
+		details.ErrorCode = CertificateFailure(*c.ErrorMessage)
+	}
+	return details
 }
 
 // CertificateLog represents a log entry during certificate issuance

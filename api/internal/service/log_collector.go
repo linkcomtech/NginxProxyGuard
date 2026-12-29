@@ -135,10 +135,14 @@ type LogCollector struct {
 	hostLogRules       atomic.Pointer[hostLogRuleSet]
 	logRulesLoadMu     sync.Mutex
 	logRulesLoadFailed atomic.Bool
+
+	// The access line of a request the WAF refused gets its reason from the
+	// WAF's event (log_collector_waf_reason.go).
+	wafReasons wafReasons
 }
 
 func NewLogCollector(logRepo *repository.LogRepository, nginxContainer string, accessLogPath string, geoIP *GeoIPService, redisCache *cache.RedisClient) *LogCollector {
-	return &LogCollector{
+	c := &LogCollector{
 		logRepo:        logRepo,
 		geoIP:          geoIP,
 		redisCache:     redisCache,
@@ -153,6 +157,8 @@ func NewLogCollector(logRepo *repository.LogRepository, nginxContainer string, a
 		redirectDomains: make(map[string]struct{}),
 		debugLog:       os.Getenv("LOG_COLLECTOR_DEBUG") == "1",
 	}
+	c.wafReasons.noQuery = c.accessLogHasNoQuery
+	return c
 }
 
 // redisBufferReady reports whether the Redis log buffer is usable right now.
@@ -408,6 +414,7 @@ func (c *LogCollector) refreshDomainCache(ctx context.Context) {
 	var newWildcards []wildcardHost
 	for _, host := range hosts {
 		for _, d := range host.DomainNames {
+			d = strings.ToLower(d) // as nginx logs $host
 			if strings.HasPrefix(d, "*.") {
 				newWildcards = append(newWildcards, wildcardHost{suffix: d[1:], hostID: host.ID})
 				continue
@@ -449,6 +456,7 @@ func (c *LogCollector) loadRedirectDomains(ctx context.Context) (map[string]stru
 	var wildcards []wildcardHost
 	for _, h := range hosts {
 		for _, d := range h.DomainNames {
+			d = strings.ToLower(d)
 			if strings.HasPrefix(d, "*.") {
 				wildcards = append(wildcards, wildcardHost{suffix: d[1:], hostID: h.ID})
 				continue
@@ -554,6 +562,7 @@ func (c *LogCollector) runBootProbe(ctx context.Context) {
 func (c *LogCollector) Stop() {
 	close(c.stopCh)
 	c.flushMu.Lock()
+	c.releaseHeldLines(time.Now().Add(wafLineHold)) // all of them
 	c.flushInner(context.Background())
 	c.flushMu.Unlock()
 	log.Println("Log collector stopped")
@@ -595,6 +604,7 @@ func (c *LogCollector) flush(ctx context.Context) {
 }
 
 func (c *LogCollector) flushInner(ctx context.Context) {
+	c.releaseHeldLines(time.Now())
 	var logs []model.CreateLogRequest
 
 	// Check Redis buffer first
@@ -644,6 +654,13 @@ func (c *LogCollector) flushInner(ctx context.Context) {
 	memSize := len(c.buffer)
 	c.bufferMu.Unlock()
 	metrics.LogCollectorBufferSize.WithLabelValues("memory").Set(float64(memSize))
+}
+
+// releaseHeldLines stores the access lines that waited in vain for a WAF event.
+func (c *LogCollector) releaseHeldLines(now time.Time) {
+	for _, line := range c.wafReasons.release(now) {
+		c.addLog(line)
+	}
 }
 
 // maxRequeueBuffer caps the in-memory buffer when failed flushes are
@@ -817,8 +834,8 @@ func toCacheLogEntry(logReq model.CreateLogRequest) *cache.LogEntry {
 		RawLog:               logReq.RawLog,
 	}
 
-	// Add extra fields for WAF logs
-	if logReq.LogType == model.LogTypeModSec {
+	// Add extra fields for WAF logs, and the access line of a WAF block
+	if logReq.LogType == model.LogTypeModSec || logReq.RuleID != 0 {
 		entry.Extra = map[string]string{
 			"rule_id":       fmt.Sprintf("%d", logReq.RuleID),
 			"rule_message":  logReq.RuleMessage,
@@ -905,7 +922,8 @@ func (c *LogCollector) addLogToMemoryBuffer(logReq model.CreateLogRequest) {
 // tags nothing. Labelling it "bot_filter" because the User-Agent was curl or
 // okhttp showed WAF blocks as bot-filter blocks, also on hosts whose bot
 // filter is off. Before that the guess also took a site's own 403s to a
-// crawler for NPG's (6efbc541). Such a 403 stays without a reason.
+// crawler for NPG's (6efbc541). Only the WAF's own event gives such a 403 a
+// reason (log_collector_waf_reason.go); without one it stays without.
 func (c *LogCollector) applyBlockReasonFallback(logReq *model.CreateLogRequest) {
 	if logReq == nil || logReq.BlockReason != "" {
 		return
@@ -949,7 +967,7 @@ func (c *LogCollector) handleAccessLine(ctx context.Context, line string) {
 	// exemption walks the list for the client as nginx had it at the line's
 	// time, not when the line is read seconds later (a line without a
 	// readable time has the time it is read); what it cannot judge counts.
-	if c.fail2ban != nil && logReq.ClientIP != "" && logReq.StatusCode >= 400 && !c.isTrustedIP(ctx, logReq.ClientIP) {
+	if c.fail2ban != nil && logReq.ClientIP != "" && logReq.StatusCode >= 400 && !IsAttackTest(logReq.HTTPReferer) && !c.isTrustedIP(ctx, logReq.ClientIP) {
 		if logReq.ProxyHostID != "" {
 			if c.fail2banExemption == nil || !accessPhaseDenial(logReq) ||
 				!c.fail2banExemption.ExemptAccessDenial(ctx, logReq.ProxyHostID, logReq.ClientIP, logReq.Timestamp) {
@@ -965,7 +983,9 @@ func (c *LogCollector) handleAccessLine(ctx context.Context, line string) {
 	if c.skipsStorage(logReq) {
 		return
 	}
-	c.addLog(*logReq)
+	if logReq = c.wafReasons.accessLine(logReq, time.Now()); logReq != nil {
+		c.addLog(*logReq)
+	}
 }
 
 // handleModSecLine processes a single ModSec audit JSON line. at is when the
@@ -994,6 +1014,11 @@ func (c *LogCollector) handleModSecLine(ctx context.Context, line string, at tim
 		log.Printf("[DEBUG] Successfully parsed ModSec log: rule=%d, type=%s", logReq.RuleID, logReq.AttackType)
 	}
 	c.addLog(*logReq)
+	if logReq.BlockReason == model.BlockReasonWAF {
+		if line := c.wafReasons.refused(logReq, at, time.Now()); line != nil {
+			c.addLog(*line)
+		}
+	}
 
 	// Notify WAF auto-ban service. The gate is "was the WAF enforcing", NOT
 	// "did the response end up 403": a host in blocking mode still answers 302
@@ -1006,7 +1031,7 @@ func (c *LogCollector) handleModSecLine(ctx context.Context, line string, at tim
 	// Detection mode still never bans: observing must not enforce. Rules the
 	// operator deliberately excluded do not count either.
 	if c.wafAutoBan != nil && logReq.ClientIP != "" &&
-		logReq.WAFEngineBlocking && logReq.ActionTaken != "excluded" &&
+		logReq.WAFEngineBlocking && logReq.ActionTaken != "excluded" && !IsAttackTest(line) &&
 		!c.isTrustedIP(ctx, logReq.ClientIP) {
 		c.wafAutoBan.RecordWAFEvent(ctx, logReq.ClientIP, logReq.Host, logReq.RuleID, logReq.RuleMessage, at)
 	}

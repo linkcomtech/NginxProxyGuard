@@ -124,6 +124,8 @@ func (h *SettingsHandler) performRestore(ctx context.Context, backup *model.Back
 		} else if err := h.nginxManager.SyncCustomErrorPages(pages); err != nil {
 			log.Printf("[Backup] Warning: failed to write custom error pages: %v", err)
 		} else if gs, err := h.settingsService.GetGlobalSettings(ctx); err == nil && gs != nil {
+			// Before the default server and the hosts: their listen lines follow it.
+			h.nginxManager.SetEnableIPv6(gs.EnableIPv6)
 			if err := h.nginxManager.GenerateDefaultServerConfig(ctx, gs.DirectIPAccessAction); err != nil {
 				log.Printf("[Backup] Warning: failed to regenerate the default server config: %v", err)
 			}
@@ -278,6 +280,15 @@ func (h *SettingsHandler) performRestore(ctx context.Context, backup *model.Back
 					}
 					result.ProxyHostsSuccess++
 				}
+			}
+		}
+
+		// Hosts that are not in the backup are gone from the database; their
+		// config files would keep serving them. A backup without the database
+		// says nothing about the hosts here.
+		if h.proxyHostRepo != nil && result.DatabaseRestored {
+			if removed := h.nginxManager.RemoveOrphanedHostConfigs(ctx, h.proxyHostRepo.GetAllEnabled); len(removed) > 0 {
+				log.Printf("[Backup] Removed %d config file(s) of hosts that are not in the backup", len(removed))
 			}
 		}
 
@@ -441,7 +452,6 @@ func (h *SettingsHandler) UploadAndRestoreBackup(c echo.Context) error {
 		IncludesCertificates: true,
 		IncludesDatabase:     true,
 		BackupType:           "uploaded",
-		Description:          "Uploaded backup for restore",
 		Status:               "completed",
 		ChecksumSHA256:       checksum,
 	}

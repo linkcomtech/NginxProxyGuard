@@ -4,6 +4,7 @@ import (
 	"nginx-proxy-guard/internal/database"
 	"nginx-proxy-guard/internal/handler"
 	"nginx-proxy-guard/internal/nginx"
+	"nginx-proxy-guard/internal/service"
 	"nginx-proxy-guard/pkg/cache"
 )
 
@@ -39,6 +40,10 @@ type Handlers struct {
 	Challenge          *handler.ChallengeHandler
 	CloudProvider      *handler.CloudProviderHandler
 	FilterSubscription *handler.FilterSubscriptionHandler
+	BlockCheck         *handler.BlockCheckHandler
+	WAFObservation     *handler.WAFObservationHandler
+	Exceptions         *handler.ExceptionHandler
+	HostMonitor        *handler.HostMonitorHandler
 	Swagger            *handler.SwaggerHandler
 	Metrics            *handler.MetricsHandler
 	HealthDetailed     *handler.HealthDetailedHandler
@@ -66,8 +71,8 @@ func InitHandlers(
 	h.Certificate = handler.NewCertificateHandler(svcs.Certificate, svcs.Audit)
 	h.Log = handler.NewLogHandler(repos.Log, redisCache, repos.RateLimit, repos.SystemSettings)
 	h.WAFTest = handler.NewWAFTestHandler()
-	h.WAF = handler.NewWAFHandler(repos.WAF, repos.ProxyHost, repos.Geo, repos.GlobalWAF, nginxManager, repos.Log)
-	h.ExploitBlockRule = handler.NewExploitBlockRuleHandler(repos.ExploitBlockRule, repos.ProxyHost, svcs.ProxyHost)
+	h.WAF = handler.NewWAFHandler(repos.WAF, repos.ProxyHost, repos.GlobalWAF, svcs.ProxyHost, repos.Log, svcs.Audit)
+	h.ExploitBlockRule = handler.NewExploitBlockRuleHandler(repos.ExploitBlockRule, repos.ProxyHost, svcs.ProxyHost, svcs.Audit)
 	h.AccessList = handler.NewAccessListHandler(repos.AccessList, svcs.ProxyHost, svcs.Audit)
 	h.AccessList.SetDNSEntries(svcs.DNSEntries)
 	h.AuthProvider = handler.NewAuthProviderHandler(svcs.AuthProvider)
@@ -82,6 +87,10 @@ func InitHandlers(
 	h.Geo.SetDNSEntries(svcs.DNSEntries)
 	h.Security = handler.NewSecurityHandler(svcs.Security, svcs.Audit)
 	h.Security.SetDNSEntries(svcs.DNSEntries)
+	h.BlockCheck = handler.NewBlockCheckHandler(svcs.BlockCheck)
+	h.WAFObservation = handler.NewWAFObservationHandler(svcs.WAFObservation)
+	h.Exceptions = handler.NewExceptionHandler(service.NewExceptionService(repos.Exceptions, repos.SystemSettings, svcs.ProxyHost))
+	h.HostMonitor = handler.NewHostMonitorHandler(repos.HostMonitor, svcs.HostMonitor, svcs.ProxyHost, svcs.Audit)
 	h.Settings = handler.NewSettingsHandler(svcs.Settings, svcs.Audit, svcs.CloudflareTunnel)
 	h.Traffic = handler.NewTrafficHandler(repos.Dashboard)
 	h.Settings.SetDNSEntries(svcs.DNSEntries)

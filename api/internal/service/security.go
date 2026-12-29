@@ -6,7 +6,11 @@ import (
 	"log"
 	"net"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"nginx-proxy-guard/internal/config"
 	"nginx-proxy-guard/internal/model"
@@ -46,6 +50,21 @@ type SecurityService struct {
 	systemSettingsRepo *repository.SystemSettingsRepository
 
 	dns dnsScopeSyncer // DNS entry service (SetDNSEntries, #320); nil: names are only stored
+
+	backendAccepts func(ctx context.Context, host string, port int) bool // SetBackendDial
+	poolChecks     singleflight.Group
+}
+
+// SetBackendDial wires the connection test of the host monitor. A few run at a
+// time, for all requests together: one that fails starts a process in the proxy
+// container.
+func (s *SecurityService) SetBackendDial(accepts func(ctx context.Context, host string, port int) bool) {
+	slots := make(chan struct{}, hostMonitorParallel)
+	s.backendAccepts = func(ctx context.Context, host string, port int) bool {
+		slots <- struct{}{}
+		defer func() { <-slots }()
+		return accepts(ctx, host, port)
+	}
 }
 
 // SetSystemSettingsRepo wires the settings the global jail's precondition needs.
@@ -98,7 +117,7 @@ func (s *SecurityService) UpdateGlobalFail2ban(ctx context.Context, req *model.U
 			return nil, err
 		}
 		if !current.Enabled {
-			return nil, fmt.Errorf("%w: configure Settings → Trusted Proxies first, or confirm that no CDN or reverse proxy sits in front of NPG (confirm_no_proxy). Behind a proxy with no trusted proxy set, every request appears to come from it, and one global ban would block every visitor behind it on every host", model.ErrInvalidInput)
+			return nil, fmt.Errorf("%w: set Settings › Proxies in front first (trusted proxies), or confirm that no CDN or reverse proxy sits in front of NPG (confirm_no_proxy). Otherwise every request appears to come from that proxy, and one ban would keep every visitor behind it out of every host", model.ErrInvalidInput)
 		}
 	}
 
@@ -233,6 +252,9 @@ func (s *SecurityService) GetRateLimit(ctx context.Context, proxyHostID string) 
 }
 
 func (s *SecurityService) UpsertRateLimit(ctx context.Context, proxyHostID string, req *model.CreateRateLimitRequest) (*model.RateLimit, error) {
+	if err := model.ValidateNginxWord("zone_size", req.ZoneSize); err != nil {
+		return nil, err
+	}
 	if err := checkDNSLimits(ctx, s.dns, rateLimitDNSScope(proxyHostID), req.WhitelistHostnames); err != nil {
 		return nil, err
 	}
@@ -344,6 +366,26 @@ func (s *SecurityService) GetUpstream(ctx context.Context, proxyHostID string) (
 	return upstream, nil
 }
 
+// checkStandbyServers refuses what nginx refuses: a standby server next to a
+// method that picks by address or at random, and a group of standby servers only.
+func checkStandbyServers(req *model.CreateUpstreamRequest) error {
+	standby := 0
+	for _, srv := range req.Servers {
+		if srv.IsBackup {
+			standby++
+		}
+	}
+	if standby > 0 && (req.LoadBalance == "ip_hash" || req.LoadBalance == "random") {
+		return fmt.Errorf("invalid servers: load_balance %s takes no standby server (is_backup)", req.LoadBalance)
+	}
+	if standby > 0 && standby == len(req.Servers) {
+		return fmt.Errorf("invalid servers: at least one server must not be a standby (is_backup)")
+	}
+	return nil
+}
+
+// UpsertUpstream stores a host's backends and applies them. It returns them
+// together with the error when they are stored and nginx did not take them.
 func (s *SecurityService) UpsertUpstream(ctx context.Context, proxyHostID string, req *model.CreateUpstreamRequest) (*model.Upstream, error) {
 	// Validate load balance method
 	if req.LoadBalance != "" {
@@ -365,13 +407,20 @@ func (s *SecurityService) UpsertUpstream(ctx context.Context, proxyHostID string
 	}
 
 	// Validate server addresses
-	for i, srv := range req.Servers {
-		if srv.Address == "" {
+	for i := range req.Servers {
+		srv := &req.Servers[i]
+		if srv.Address = strings.TrimSpace(srv.Address); srv.Address == "" {
 			return nil, fmt.Errorf("server %d: address is required", i+1)
+		}
+		if !model.IsBackendAddress(srv.Address) {
+			return nil, fmt.Errorf("server %d: invalid address %.60q", i+1, srv.Address)
 		}
 		if srv.Port < 0 || srv.Port > 65535 {
 			return nil, fmt.Errorf("server %d: invalid port %d", i+1, srv.Port)
 		}
+	}
+	if err := checkStandbyServers(req); err != nil {
+		return nil, err
 	}
 
 	upstream, err := s.upstreamRepo.Upsert(ctx, proxyHostID, req)
@@ -382,7 +431,7 @@ func (s *SecurityService) UpsertUpstream(ctx context.Context, proxyHostID string
 	// Regenerate nginx config to apply upstream changes
 	if s.proxyHostService != nil {
 		if regenErr := s.proxyHostService.RegenerateConfigForHost(ctx, proxyHostID); regenErr != nil {
-			log.Printf("[Upstream] Warning: failed to regenerate config for host %s: %v", proxyHostID, regenErr)
+			return upstream, regenErr
 		}
 	}
 
@@ -404,7 +453,16 @@ func (s *SecurityService) DeleteUpstream(ctx context.Context, proxyHostID string
 	return nil
 }
 
+// GetUpstreamHealth connects to the servers of a pool and says which of them
+// take the connection. Requests for the same pool share one check. (#452)
 func (s *SecurityService) GetUpstreamHealth(ctx context.Context, id string) (*model.UpstreamHealthStatus, error) {
+	status, err, _ := s.poolChecks.Do(id, func() (any, error) {
+		return s.checkPool(context.WithoutCancel(ctx), id) // the others wait for it too
+	})
+	return status.(*model.UpstreamHealthStatus), err
+}
+
+func (s *SecurityService) checkPool(ctx context.Context, id string) (*model.UpstreamHealthStatus, error) {
 	upstream, err := s.upstreamRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get upstream health: %w", err)
@@ -412,37 +470,63 @@ func (s *SecurityService) GetUpstreamHealth(ctx context.Context, id string) (*mo
 	if upstream == nil {
 		return nil, nil
 	}
+	host, err := s.proxyHostRepo.GetByID(ctx, upstream.ProxyHostID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the host of an upstream: %w", err)
+	}
+	accepts := s.backendAccepts
+	if host != nil && host.IsStream() && model.NormalizeStreamProtocol(host.StreamProtocol) != model.StreamProtocolTCP {
+		accepts = nil // UDP has no connection to open
+	}
+	return poolHealth(ctx, upstream, accepts, time.Now()), nil
+}
 
-	healthyCount := 0
-	unhealthyCount := 0
-	serverStatuses := make([]model.ServerHealthStatus, len(upstream.Servers))
-
-	for i, srv := range upstream.Servers {
-		if srv.IsHealthy && !srv.IsDown {
-			healthyCount++
-		} else {
-			unhealthyCount++
-		}
-		serverStatuses[i] = model.ServerHealthStatus{
-			Address:     srv.Address,
-			Port:        srv.Port,
-			IsHealthy:   srv.IsHealthy,
-			IsBackup:    srv.IsBackup,
-			IsDown:      srv.IsDown,
-			LastCheckAt: srv.LastCheckAt,
-			LastError:   srv.LastError,
+// poolHealth checks the servers of a pool that get traffic. A pool is healthy
+// while one of them is, as nginx passes the others over. Without a way to check
+// they pass for healthy and have no check time.
+func poolHealth(ctx context.Context, upstream *model.Upstream, accepts func(ctx context.Context, host string, port int) bool, now time.Time) *model.UpstreamHealthStatus {
+	target := func(srv model.UpstreamServer) probe {
+		return probe{target: net.JoinHostPort(model.NormalizeForwardHost(srv.Address), strconv.Itoa(srv.Port))}
+	}
+	checked := func(srv model.UpstreamServer) bool {
+		return accepts != nil && !strings.HasPrefix(srv.Address, "unix:") // a socket is no address to connect to
+	}
+	var checks []probe
+	for _, srv := range upstream.Servers {
+		if checked(srv) && !srv.IsDown {
+			checks = append(checks, target(srv))
 		}
 	}
+	answers := runProbes(checks, func(p probe) bool {
+		host, port := splitTarget(p.target)
+		return accepts(ctx, host, port)
+	})
 
-	return &model.UpstreamHealthStatus{
-		UpstreamID:     upstream.ID,
-		Name:           upstream.Name,
-		IsHealthy:      upstream.IsHealthy,
-		HealthyCount:   healthyCount,
-		UnhealthyCount: unhealthyCount,
-		LastCheckAt:    upstream.LastCheckAt,
-		Servers:        serverStatuses,
-	}, nil
+	status := &model.UpstreamHealthStatus{UpstreamID: upstream.ID, Name: upstream.Name, Servers: make([]model.ServerHealthStatus, len(upstream.Servers))}
+	if len(checks) > 0 {
+		status.LastCheckAt = &now
+	}
+	for i, srv := range upstream.Servers {
+		server := model.ServerHealthStatus{Address: srv.Address, Port: srv.Port, IsBackup: srv.IsBackup, IsDown: srv.IsDown}
+		switch {
+		case srv.IsDown:
+		case !checked(srv):
+			server.IsHealthy = true
+		default:
+			server.IsHealthy, server.LastCheckAt = answers[target(srv)], &now
+			if !server.IsHealthy {
+				server.LastError = "no connection"
+			}
+		}
+		if server.IsHealthy {
+			status.HealthyCount++
+		} else {
+			status.UnhealthyCount++
+		}
+		status.Servers[i] = server
+	}
+	status.IsHealthy = status.HealthyCount > 0
+	return status
 }
 
 // ---- IP Ban History ----
@@ -528,19 +612,6 @@ func (s *SecurityService) BanIP(ctx context.Context, req *BanIPRequest) (*model.
 		return nil, fmt.Errorf("failed to ban IP: %w", err)
 	}
 
-	// Add to Redis cache for fast lookup
-	if s.redisCache != nil && s.redisCache.IsReady() {
-		hostID := ""
-		if req.ProxyHostID != nil {
-			hostID = *req.ProxyHostID
-		}
-		var ttl time.Duration
-		if req.BanTime > 0 {
-			ttl = time.Duration(req.BanTime) * time.Second
-		}
-		s.redisCache.AddBannedIP(ctx, req.IPAddress, hostID, ttl)
-	}
-
 	// Record ban history
 	if s.historyRepo != nil {
 		domainName := ""
@@ -570,71 +641,16 @@ func (s *SecurityService) BanIP(ctx context.Context, req *BanIPRequest) (*model.
 		}
 	}
 
-	// Regenerate nginx config to apply banned IP (in background for speed)
-	go s.regenerateConfigsForBan(req.ProxyHostID)
+	s.refreshForBan(req.ProxyHostID)
 
 	return bannedIP, nil
 }
 
-// regenerateConfigsForBan regenerates configs after an IP ban/unban.
-func (s *SecurityService) regenerateConfigsForBan(proxyHostID *string) {
-	ctx, cancel := context.WithTimeout(context.Background(), config.ContextTimeout)
-	defer cancel()
-
-	if s.proxyHostService == nil {
-		return
-	}
-
-	if proxyHostID != nil {
-		// Regenerate specific host config without immediate reload
-		if _, err := s.proxyHostService.UpdateWithoutReload(ctx, *proxyHostID, nil); err != nil {
-			log.Printf("[SecurityService] IP ban change NOT applied to host %s — config regeneration failed (ban is saved in DB and will be enforced on the next successful config sync): %v", *proxyHostID, err)
-			return
-		}
-	} else {
-		// For global ban, regenerate all enabled hosts without reload
-		hosts, _, err := s.proxyHostRepo.List(ctx, 1, config.MaxWAFRulesLimit, "", "", "", model.ProxyHostListFilter{})
-		if err != nil {
-			log.Printf("[SecurityService] IP ban change NOT applied to nginx — failed to list proxy hosts (ban is saved in DB and will be enforced on the next successful config sync): %v", err)
-			return
-		}
-		for _, host := range hosts {
-			if host.Enabled {
-				if _, err := s.proxyHostService.UpdateWithoutReload(ctx, host.ID, nil); err != nil {
-					log.Printf("[SecurityService] IP ban change NOT applied to host %s — config regeneration failed (ban is saved in DB and will be enforced on the next successful config sync): %v", host.ID, err)
-				}
-			}
-		}
-	}
-	// Request single debounced reload after all configs are generated
-	if s.nginxReloader != nil {
-		s.nginxReloader.RequestReload(ctx)
-	}
-}
-
-// regenerateAllConfigsForBan regenerates all host configs and requests a debounced reload.
-func (s *SecurityService) regenerateAllConfigsForBan() {
-	ctx, cancel := context.WithTimeout(context.Background(), config.ContextTimeout)
-	defer cancel()
-
-	if s.proxyHostService == nil || s.proxyHostRepo == nil {
-		return
-	}
-
-	hosts, _, err := s.proxyHostRepo.List(ctx, 1, config.MaxWAFRulesLimit, "", "", "", model.ProxyHostListFilter{})
-	if err != nil {
-		log.Printf("[SecurityService] IP ban list change NOT applied to nginx — failed to list proxy hosts (the change is saved in DB and will be enforced on the next successful config sync): %v", err)
-		return
-	}
-	for _, host := range hosts {
-		if host.Enabled {
-			if _, err := s.proxyHostService.UpdateWithoutReload(ctx, host.ID, nil); err != nil {
-				log.Printf("[SecurityService] IP ban list change NOT applied to host %s — config regeneration failed (the change is saved in DB and will be enforced on the next successful config sync): %v", host.ID, err)
-			}
-		}
-	}
-	if s.nginxReloader != nil {
-		s.nginxReloader.RequestReload(ctx)
+// refreshForBan renders the hosts a changed ban covers again, in the
+// background: one host, or all of them for a global ban.
+func (s *SecurityService) refreshForBan(proxyHostID *string) {
+	if s.proxyHostService != nil {
+		s.proxyHostService.RequestHostRefresh(derefString(proxyHostID))
 	}
 }
 
@@ -680,22 +696,11 @@ func (s *SecurityService) UpdateBanDuration(ctx context.Context, id string, seco
 }
 
 func (s *SecurityService) UnbanIP(ctx context.Context, id string, userID *string, userEmail string) error {
-	// Get banned IP info before deleting (for history and cache removal)
+	// Get banned IP info before deleting (for the history and the refresh)
 	bannedIP, _ := s.rateLimitRepo.GetBannedIPByID(ctx, id)
 
 	if err := s.rateLimitRepo.UnbanIP(ctx, id); err != nil {
 		return fmt.Errorf("failed to unban IP: %w", err)
-	}
-
-	// Remove from Redis cache
-	if s.redisCache != nil && bannedIP != nil {
-		hostID := ""
-		if bannedIP.ProxyHostID != nil {
-			hostID = *bannedIP.ProxyHostID
-		}
-		if err := s.redisCache.RemoveBannedIP(ctx, bannedIP.IPAddress, hostID); err != nil {
-			log.Printf("[SecurityService] Failed to remove banned IP from cache: %v", err)
-		}
 	}
 
 	// Record unban history
@@ -715,23 +720,25 @@ func (s *SecurityService) UnbanIP(ctx context.Context, id string, userID *string
 		}
 	}
 
-	// Regenerate all enabled host configs in background
-	go s.regenerateAllConfigsForBan()
+	if bannedIP != nil {
+		s.refreshForBan(bannedIP.ProxyHostID)
+	} else {
+		s.refreshForBan(nil)
+	}
 
 	return nil
 }
 
 // UnbanIPs unbans a batch of IPs by ID in a single transaction. Returns the
 // number of rows actually deleted (IDs no longer present are silently skipped).
-// Records one history event per IP, removes each from Redis cache, then
-// regenerates nginx configs ONCE — avoiding N regenerations that the
+// Records one history event per IP, then regenerates nginx configs ONCE — avoiding N regenerations that the
 // per-IP loop would cause.
 func (s *SecurityService) UnbanIPs(ctx context.Context, ids []string, userID *string, userEmail string) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
 
-	// Pre-fetch IP/host info for cache removal and history records.
+	// Pre-fetch IP/host info for the refresh and the history records.
 	// Done BEFORE delete so we have the data we need.
 	records, err := s.rateLimitRepo.GetBannedIPsByIDs(ctx, ids)
 	if err != nil {
@@ -743,18 +750,7 @@ func (s *SecurityService) UnbanIPs(ctx context.Context, ids []string, userID *st
 		return 0, fmt.Errorf("failed to unban IPs: %w", err)
 	}
 
-	// Remove each IP from Redis cache (per-host or global) and record history.
 	for _, b := range records {
-		if s.redisCache != nil {
-			hostID := ""
-			if b.ProxyHostID != nil {
-				hostID = *b.ProxyHostID
-			}
-			if err := s.redisCache.RemoveBannedIP(ctx, b.IPAddress, hostID); err != nil {
-				log.Printf("[SecurityService] Failed to remove banned IP from cache (bulk): %v", err)
-			}
-		}
-
 		if s.historyRepo != nil {
 			historyEvent := &model.IPBanHistory{
 				EventType:   model.BanEventTypeUnban,
@@ -772,8 +768,9 @@ func (s *SecurityService) UnbanIPs(ctx context.Context, ids []string, userID *st
 		}
 	}
 
-	// Single nginx config regeneration covers all hosts affected by the bulk.
-	go s.regenerateAllConfigsForBan()
+	for _, b := range records {
+		s.refreshForBan(b.ProxyHostID)
+	}
 
 	return deleted, nil
 }
@@ -799,23 +796,8 @@ func (s *SecurityService) UnbanIPByAddress(ctx context.Context, ip string, userI
 		return fmt.Errorf("failed to unban IP by address: %w", err)
 	}
 
-	// Remove from Redis cache (both global and all host-specific)
-	if s.redisCache != nil {
-		if err := s.redisCache.RemoveBannedIP(ctx, ip, ""); err != nil {
-			log.Printf("[SecurityService] Failed to remove banned IP from global cache: %v", err)
-		}
-		if s.proxyHostRepo != nil {
-			hosts, _, err := s.proxyHostRepo.List(ctx, 1, config.MaxWAFRulesLimit, "", "", "", model.ProxyHostListFilter{})
-			if err == nil && hosts != nil {
-				for _, host := range hosts {
-					s.redisCache.RemoveBannedIP(ctx, ip, host.ID)
-				}
-			}
-		}
-	}
-
-	// Regenerate all enabled host configs in background with debounced reload
-	go s.regenerateAllConfigsForBan()
+	// The address may have been banned on any host.
+	s.refreshForBan(nil)
 
 	return nil
 }
@@ -858,11 +840,23 @@ func (s *SecurityService) UpsertBotFilter(ctx context.Context, proxyHostID strin
 	return filter, nil
 }
 
-func (s *SecurityService) DeleteBotFilter(ctx context.Context, proxyHostID string) error {
+// DeleteBotFilter deletes a host's own bot filter and applies that. deleted is
+// true when it is gone, also when nginx did not take the change (err).
+func (s *SecurityService) DeleteBotFilter(ctx context.Context, proxyHostID string) (deleted bool, err error) {
 	if err := s.botFilterRepo.Delete(ctx, proxyHostID); err != nil {
-		return fmt.Errorf("failed to delete bot filter: %w", err)
+		return false, fmt.Errorf("failed to delete bot filter: %w", err)
 	}
-	return nil
+	// The host follows the global bot filter again: nginx has to know.
+	host, err := s.proxyHostRepo.GetByID(ctx, proxyHostID)
+	if err != nil {
+		return true, fmt.Errorf("failed to read the host after deleting its bot filter: %w", err)
+	}
+	if host != nil && host.Enabled && s.proxyHostService != nil {
+		if _, err := s.proxyHostService.Update(ctx, proxyHostID, &model.UpdateProxyHostRequest{}); err != nil {
+			return true, fmt.Errorf("failed to regenerate nginx config after deleting the bot filter: %w", err)
+		}
+	}
+	return true, nil
 }
 
 // GetGlobalBotFilter returns the singleton global bot-filter default (#198).
@@ -1005,6 +999,9 @@ func (s *SecurityService) UpdateGlobalRateLimit(ctx context.Context, req *model.
 	if s.globalRateLimitRepo == nil {
 		return nil, fmt.Errorf("global rate limit is not available")
 	}
+	if err := model.ValidateNginxWord("zone_size", req.ZoneSize); err != nil {
+		return nil, err
+	}
 	if err := checkDNSLimits(ctx, s.dns, globalRateLimitDNSScope, req.WhitelistHostnames); err != nil {
 		return nil, err
 	}
@@ -1030,25 +1027,16 @@ func (s *SecurityService) GetGlobalWAF(ctx context.Context) (*model.GlobalWAF, e
 	return s.globalWAFRepo.GetGlobal(ctx)
 }
 
-// UpdateGlobalWAF updates the global WAF default and regenerates every
-// inheriting host so the new default takes effect (#198 slice 6). Note: WAF/
-// ModSecurity changes only apply after a proxy container restart (reload does
-// not reparse ModSec rules) — the regenerated host_{id}.conf files are correct,
-// but the running WAF picks them up on the next restart.
+// UpdateGlobalWAF changes the WAF default for all hosts, for the hosts that
+// follow it too (#198 slice 6).
 func (s *SecurityService) UpdateGlobalWAF(ctx context.Context, req *model.UpdateGlobalWAFRequest) (*model.GlobalWAF, error) {
 	if s.globalWAFRepo == nil {
 		return nil, fmt.Errorf("global WAF is not available")
 	}
-	g, err := s.globalWAFRepo.Upsert(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to update global WAF: %w", err)
+	if s.proxyHostService == nil {
+		return s.globalWAFRepo.Upsert(ctx, req)
 	}
-	if s.proxyHostService != nil {
-		if err := s.proxyHostService.SyncAllConfigs(ctx); err != nil {
-			return nil, fmt.Errorf("failed to regenerate configs: %w", err)
-		}
-	}
-	return g, nil
+	return s.proxyHostService.ChangeDefaultWAF(ctx, req)
 }
 
 func (s *SecurityService) ApplySecurityHeaderPreset(ctx context.Context, proxyHostID string, preset string) (*model.SecurityHeaders, error) {

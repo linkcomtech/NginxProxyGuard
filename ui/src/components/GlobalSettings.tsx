@@ -7,6 +7,7 @@ import {
   resetGlobalSettings,
   applySettingsPreset,
 } from '../api/settings';
+import { ApiError, isNginxReloadRefusal } from '../api/client';
 import type { GlobalSettings as GlobalSettingsType } from '../types/settings';
 import type { TabType } from './global-settings/types';
 import WorkerTab from './global-settings/WorkerTab';
@@ -37,6 +38,11 @@ import {
   Tabs,
   useConfirm,
 } from './ui';
+import { UnsavedGuard } from './shell/UnsavedGuard';
+import { withEdit } from '../utils/withEdit';
+
+/** Codes of a change that is stored although nginx keeps its old configuration. */
+const STORED = ['nginx_busy', 'nginx_config_rejected', 'nginx_reload_rejected'];
 
 export default function GlobalSettings() {
   const { t } = useTranslation(['settings', 'navigation', 'common']);
@@ -54,6 +60,18 @@ export default function GlobalSettings() {
 
   const [saveMessage, setSaveMessage, clearMessage] = useActionResult();
 
+  const showFailure = (title: string, error: Error, keepEdits = false) => {
+    if (!(error instanceof ApiError) || !STORED.includes(error.code ?? '')) {
+      setSaveMessage({ type: 'error', text: `${title}: ${error.message}` });
+      return;
+    }
+    setSaveMessage({ type: 'error', text: t(`global.notApplied.${error.code}`), details: error.details || error.message });
+    // The form compares with what is stored now, so that a value put back to
+    // what it was before counts as a change and can be saved.
+    queryClient.invalidateQueries({ queryKey: ['globalSettings'] });
+    if (!keepEdits || isNginxReloadRefusal(error)) setEditedSettings({});
+  };
+
   const updateMutation = useMutation({
     mutationFn: updateGlobalSettings,
     onMutate: clearMessage,
@@ -62,9 +80,7 @@ export default function GlobalSettings() {
       setEditedSettings({});
       setSaveMessage({ type: 'success', text: t('messages.saveSuccess') });
     },
-    onError: (error: Error) => {
-      setSaveMessage({ type: 'error', text: `${t('messages.saveFailed')}: ${error.message}` });
-    },
+    onError: (error: Error) => showFailure(t('messages.saveFailed'), error, true),
   });
 
   const resetMutation = useMutation({
@@ -75,9 +91,7 @@ export default function GlobalSettings() {
       setEditedSettings({});
       setSaveMessage({ type: 'success', text: t('global.buttons.resetDone') });
     },
-    onError: (error: Error) => {
-      setSaveMessage({ type: 'error', text: `${t('global.buttons.resetFailed')}: ${error.message}` });
-    },
+    onError: (error: Error) => showFailure(t('global.buttons.resetFailed'), error),
   });
 
   const presetMutation = useMutation({
@@ -88,9 +102,7 @@ export default function GlobalSettings() {
       setEditedSettings({});
       setSaveMessage({ type: 'success', text: t('global.preset.applied') });
     },
-    onError: (error: Error) => {
-      setSaveMessage({ type: 'error', text: `${t('global.preset.failed')}: ${error.message}` });
-    },
+    onError: (error: Error) => showFailure(t('global.preset.failed'), error),
   });
 
   const handleApplyPerformancePreset = async () => {
@@ -113,7 +125,7 @@ export default function GlobalSettings() {
   };
 
   const handleChange = (key: keyof GlobalSettingsType, value: string | number | boolean) => {
-    setEditedSettings((prev) => ({ ...prev, [key]: value }));
+    setEditedSettings((prev) => withEdit(prev, settings, key, value));
   };
 
   const handleSave = () => {
@@ -227,6 +239,7 @@ export default function GlobalSettings() {
             >
               {t('global.buttons.reset')}
             </Button>
+            <UnsavedGuard when={isModified && canWrite} />
             <Button
               variant="primary"
               onClick={handleSave}

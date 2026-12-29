@@ -15,6 +15,9 @@ export interface WAFTestResult {
   blocked: boolean;
   response_time_ms: number;
   description: string;
+  /** Why the test says nothing about the WAF. */
+  error?: string;
+  code?: 'no_answer' | 'refuses_anyway';
 }
 
 export async function fetchAttackPatterns(): Promise<AttackPattern[]> {

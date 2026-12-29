@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,6 +25,16 @@ type ProxyHostHandler struct {
 	// accessLists names a newly linked access list's domains in the
 	// update audit (SetAccessLists, proxy_host_audit.go); nil names none.
 	accessLists accessListReader
+	// autoHTTPS creates hosts that get HTTPS by themselves and says how the
+	// HTTPS of the others stands (SetAutoHTTPS).
+	autoHTTPS *service.AutoHTTPS
+	probe     BackendProbe
+}
+
+// SetAutoHTTPS wires automatic HTTPS, and the check of a backend address
+// before a host is created.
+func (h *ProxyHostHandler) SetAutoHTTPS(a *service.AutoHTTPS, probe BackendProbe) {
+	h.autoHTTPS, h.probe = a, probe
 }
 
 func NewProxyHostHandler(svc *service.ProxyHostService, audit *service.AuditService, dnsProvider *service.DNSProviderService, ddnsRepo *repository.DDNSRepository) *ProxyHostHandler {
@@ -83,12 +94,12 @@ func (h *ProxyHostHandler) Create(c echo.Context) error {
 			})
 		}
 	}
+	if (proxyType == model.ProxyTypeStream || req.ForwardPort != 0) && !ValidatePort(req.ForwardPort) {
+		return c.JSON(http.StatusBadRequest, map[string]string{
+			"error": "forward_port must be between 1 and 65535",
+		})
+	}
 	if proxyType == model.ProxyTypeStream {
-		if !ValidatePort(req.ForwardPort) {
-			return c.JSON(http.StatusBadRequest, map[string]string{
-				"error": "forward_port must be between 1 and 65535",
-			})
-		}
 		if !ValidatePort(req.StreamListenPort) {
 			return c.JSON(http.StatusBadRequest, map[string]string{
 				"error": "stream_listen_port must be between 1 and 65535",
@@ -96,7 +107,13 @@ func (h *ProxyHostHandler) Create(c echo.Context) error {
 		}
 	}
 
-	host, err := h.service.Create(c.Request().Context(), &req)
+	var host *model.ProxyHost
+	var err error
+	if req.AutoHTTPS {
+		host, err = h.autoHTTPS.CreateHost(service.ContextWithAudit(c.Request().Context(), c), &req, authMiddleware.HasPermissionFromContext(c, model.PermissionCertWrite))
+	} else {
+		host, err = h.service.Create(c.Request().Context(), &req)
+	}
 	if err != nil {
 		if reloadRefused(err) && host != nil {
 			// The host is saved and its file is on disk (the service keeps
@@ -116,6 +133,13 @@ func (h *ProxyHostHandler) Create(c echo.Context) error {
 	}
 
 	h.auditCreate(c, &req)
+	if req.AutoHTTPS {
+		// The renderer may have worked on this object: read what was saved.
+		if saved, err := h.service.GetByID(c.Request().Context(), host.ID); err == nil && saved != nil {
+			host = saved
+		}
+	}
+	h.describe(c, host)
 
 	return c.JSON(http.StatusCreated, host)
 }
@@ -143,6 +167,7 @@ func (h *ProxyHostHandler) GetByID(c echo.Context) error {
 	if host == nil {
 		return notFoundError(c, "Proxy host")
 	}
+	h.describe(c, host)
 
 	return c.JSON(http.StatusOK, host)
 }
@@ -196,6 +221,12 @@ func parseProxyHostListFilter(c echo.Context) (model.ProxyHostListFilter, error)
 		}
 		f.Enabled = &b
 	}
+	if v := c.QueryParam("protection"); v != "" {
+		if !slices.Contains(model.ProtectionFilters, v) {
+			return f, fmt.Errorf("%w: protection must be one of %s", model.ErrInvalidInput, strings.Join(model.ProtectionFilters, ", "))
+		}
+		f.Protection, f.DefaultHidden = v, !authMiddleware.HasPermissionFromContext(c, model.PermissionWAFRead)
+	}
 	return f, nil
 }
 
@@ -222,6 +253,11 @@ func (h *ProxyHostHandler) List(c echo.Context) error {
 	if err != nil {
 		return databaseError(c, "list proxy hosts", err)
 	}
+	hosts := make([]*model.ProxyHost, len(response.Data))
+	for i := range response.Data {
+		hosts[i] = &response.Data[i]
+	}
+	h.describe(c, hosts...)
 
 	return c.JSON(http.StatusOK, response)
 }
@@ -454,7 +490,13 @@ func (h *ProxyHostHandler) Clone(c echo.Context) error {
 	// Get source host info for audit
 	sourceHost, _ := h.service.GetByID(c.Request().Context(), id)
 
-	host, err := h.service.Clone(c.Request().Context(), id, &req)
+	var host *model.ProxyHost
+	var err error
+	if req.AutoHTTPS {
+		host, err = h.autoHTTPS.CloneHost(service.ContextWithAudit(c.Request().Context(), c), id, &req, authMiddleware.HasPermissionFromContext(c, model.PermissionCertWrite))
+	} else {
+		host, err = h.service.Clone(c.Request().Context(), id, &req)
+	}
 	if err != nil {
 		if reloadRefused(err) && host != nil {
 			// The clone is saved and its file is on disk (the service keeps
@@ -480,6 +522,7 @@ func (h *ProxyHostHandler) Clone(c echo.Context) error {
 	}
 
 	h.auditClone(c, sourceHost, host, &req)
+	h.describe(c, host)
 
 	return c.JSON(http.StatusCreated, host)
 }

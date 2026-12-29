@@ -157,7 +157,7 @@ export function BannedIPList() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['banned-ips'] })
     },
-    onError: failed(t('bannedIp.actions.unban')),
+    onError: failed(t('bannedIp.messages.unbanFailed')),
     onSettled: () => setUnbanningId(null),
   })
 
@@ -167,7 +167,7 @@ export function BannedIPList() {
       queryClient.invalidateQueries({ queryKey: ['banned-ips'] })
       setSelectedIds(new Set())
     },
-    onError: failed(t('bannedIp.bulk.unban')),
+    onError: failed(t('bannedIp.messages.unbanFailed')),
   })
 
   const handleToggleSelect = (id: string) => {
@@ -218,7 +218,7 @@ export function BannedIPList() {
       tone: 'danger',
     })
     if (!ok) return
-    runUnbanAll().catch(failed(t('bannedIp.bulk.unbanAll', { count: total })))
+    runUnbanAll().catch(failed(t('bannedIp.messages.unbanFailed')))
   }
 
   const banMutation = useMutation({
@@ -438,7 +438,6 @@ export function BannedIPList() {
                         <option value="manual">{t('bannedIp.filter.manualOnly')}</option>
                         <option value="waf">{t('bannedIp.filter.waf')}</option>
                         <option value="fail2ban">{t('bannedIp.filter.fail2ban')}</option>
-                        <option value="rate_limit">{t('bannedIp.filter.rateLimit')}</option>
                       </Select>
                     </span>
                   </div>

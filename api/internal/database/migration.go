@@ -2089,8 +2089,58 @@ END $$`,
 )`,
 		},
 		{
+			// Host monitor: the hosts whose outages are not watched for.
+			desc: "proxy_host_monitor",
+			sql: `CREATE TABLE IF NOT EXISTS public.proxy_host_monitor (
+    proxy_host_id uuid NOT NULL,
+    alerts boolean DEFAULT true NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT proxy_host_monitor_pkey PRIMARY KEY (proxy_host_id),
+    CONSTRAINT proxy_host_monitor_proxy_host_id_fkey FOREIGN KEY (proxy_host_id) REFERENCES public.proxy_hosts(id) ON DELETE CASCADE
+)`,
+		},
+		{
 			desc: "maintenance_page singleton (#419)",
 			sql:  `CREATE UNIQUE INDEX IF NOT EXISTS idx_maintenance_page_singleton ON public.maintenance_page USING btree ((true))`,
+		},
+		{
+			// Since when a host runs its present WAF settings. Rows written
+			// before carry no count of what blocking would have stopped, so
+			// the time of the upgrade is right for all of them.
+			desc: "v2.79.0: proxy_hosts.waf_since",
+			sql:  `ALTER TABLE public.proxy_hosts ADD COLUMN IF NOT EXISTS waf_since timestamp with time zone DEFAULT now() NOT NULL`,
+		},
+		{
+			desc: "v2.79.0: global_waf.waf_since",
+			sql:  `ALTER TABLE public.global_waf ADD COLUMN IF NOT EXISTS waf_since timestamp with time zone DEFAULT now() NOT NULL`,
+		},
+		{
+			// Which waf_since is the time of the upgrade and which one of a
+			// change since then: the first is no later than this.
+			desc: "v2.79.0: when waf_since was added",
+			sql:  `INSERT INTO schema_migrations (version) VALUES ('waf_since_v1') ON CONFLICT DO NOTHING`,
+		},
+		{
+			// Set on hosts NPG gets HTTPS for, until their first certificate.
+			desc: "v2.79.0: proxy_hosts.ssl_force_https_pending",
+			sql:  `ALTER TABLE public.proxy_hosts ADD COLUMN IF NOT EXISTS ssl_force_https_pending boolean DEFAULT false NOT NULL`,
+		},
+		{
+			// A list added without a name had its address as the name, and
+			// net/http quotes the address in a download error, both with the
+			// key of a paid or private list. Callers who may only read see
+			// them. New rows carry no key; these two run on every boot because
+			// the table is small and a restored backup can bring old rows back.
+			desc: "v3.0.0: keys of addresses in the names of blocklists",
+			sql: `UPDATE public.filter_subscriptions
+   SET name = regexp_replace(split_part(name, '?', 1), '//[^/]*@', '//')
+ WHERE name = url AND url ~ '(\?|//[^/]*@)'`,
+		},
+		{
+			desc: "v3.0.0: keys of addresses in the download errors of blocklists",
+			sql: `UPDATE public.filter_subscriptions
+   SET last_error = regexp_replace(regexp_replace(last_error, '("https?://)[^"/?]*@', '\1', 'g'), '("https?://[^"?]*\?)[^"]*"', '\1[redacted]"', 'g')
+ WHERE last_error ~ '"https?://[^"]*[?@]'`,
 		},
 	}
 	for _, a := range upgrades {

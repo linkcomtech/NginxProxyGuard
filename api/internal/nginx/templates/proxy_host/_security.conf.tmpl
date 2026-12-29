@@ -7,21 +7,21 @@
     # Apply geo restriction only if not in allowed IPs
     set $geo_block_check "";
 {{if eq .GeoRestriction.Mode "whitelist"}}
-    if ($geoip2_country_code !~ "^({{join .GeoRestriction.Countries "|"}}{{if .GeoRestriction.AllowPrivateIPs}}|--{{end}})$") {
+    if ($geoip2_country_code !~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_block_check "Y";
         set $block_reason_var "geo_block";
     }
 {{else}}
-    if ($geoip2_country_code ~ "^({{join .GeoRestriction.Countries "|"}})$") {
+    if ($geoip2_country_code ~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_block_check "Y";
         set $block_reason_var "geo_block";
     }
-{{if .GeoRestriction.AllowPrivateIPs}}
-    # Allow private IPs (geo code "--")
-    if ($geoip2_country_code = "--") {
+
+{{end}}{{if .GeoRestriction.AllowPrivateIPs}}
+    if ($npg_geo_local_{{sanitizeID .Host.ID}} = 1) {
         set $geo_block_check "";
+        set $block_reason_var "-";
     }
-{{end}}
 {{end}}
 {{if .GeoRestriction.AllowSearchBots}}
     # Allow search engine bots - bypass geo restriction
@@ -47,21 +47,21 @@
     # Allow search engine bots - bypass geo restriction
     set $geo_block_check "";
 {{if eq .GeoRestriction.Mode "whitelist"}}
-    if ($geoip2_country_code !~ "^({{join .GeoRestriction.Countries "|"}}{{if .GeoRestriction.AllowPrivateIPs}}|--{{end}})$") {
+    if ($geoip2_country_code !~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_block_check "Y";
         set $block_reason_var "geo_block";
     }
 {{else}}
-    if ($geoip2_country_code ~ "^({{join .GeoRestriction.Countries "|"}})$") {
+    if ($geoip2_country_code ~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_block_check "Y";
         set $block_reason_var "geo_block";
     }
-{{if .GeoRestriction.AllowPrivateIPs}}
-    # Allow private IPs (geo code "--")
-    if ($geoip2_country_code = "--") {
+
+{{end}}{{if .GeoRestriction.AllowPrivateIPs}}
+    if ($npg_geo_local_{{sanitizeID .Host.ID}} = 1) {
         set $geo_block_check "";
+        set $block_reason_var "-";
     }
-{{end}}
 {{end}}
     # Allow search bots
     if ($is_search_bot = 1) {
@@ -84,10 +84,16 @@
 {{if eq .GeoRestriction.Mode "whitelist"}}
     # Check geo restriction (skip for ACME challenge)
     set $geo_direct_block "";
-    if ($geoip2_country_code !~ "^({{join .GeoRestriction.Countries "|"}}{{if .GeoRestriction.AllowPrivateIPs}}|--{{end}})$") {
+    if ($geoip2_country_code !~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_direct_block "Y";
         set $block_reason_var "geo_block";
     }
+{{- if .GeoRestriction.AllowPrivateIPs}}
+    if ($npg_geo_local_{{sanitizeID .Host.ID}} = 1) {
+        set $geo_direct_block "";
+        set $block_reason_var "-";
+    }
+{{- end}}
 {{- if $.TrustedConfigured}}
     # Global trusted IPs - bypass geo restriction
     if ($npg_trusted_{{sanitizeID $.Host.ID}} = 1) {
@@ -102,13 +108,12 @@
 {{else}}
     # Check geo restriction (skip for ACME challenge)
     set $geo_direct_block "";
-    if ($geoip2_country_code ~ "^({{join .GeoRestriction.Countries "|"}})$") {
+    if ($geoip2_country_code ~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_direct_block "Y";
         set $block_reason_var "geo_block";
     }
 {{if .GeoRestriction.AllowPrivateIPs}}
-    # Allow private IPs (geo code "--") - skip block
-    if ($geoip2_country_code = "--") {
+    if ($npg_geo_local_{{sanitizeID .Host.ID}} = 1) {
         set $geo_direct_block "";
         set $block_reason_var "-";
     }
@@ -147,19 +152,18 @@
     # when it refuses: a visitor who passes the challenge is not blocked.
     set $geo_blocked 0;
 {{if eq .GeoRestriction.Mode "whitelist"}}
-    if ($geoip2_country_code !~ "^({{join .GeoRestriction.Countries "|"}}{{if .GeoRestriction.AllowPrivateIPs}}|--{{end}})$") {
+    if ($geoip2_country_code !~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_blocked 1;
     }
 {{else}}
-    if ($geoip2_country_code ~ "^({{join .GeoRestriction.Countries "|"}})$") {
+    if ($geoip2_country_code ~ "^({{.GeoRestriction.CountryPattern}})$") {
         set $geo_blocked 1;
     }
-{{if .GeoRestriction.AllowPrivateIPs}}
-    # Allow private IPs (geo code "--")
-    if ($geoip2_country_code = "--") {
+
+{{end}}{{if .GeoRestriction.AllowPrivateIPs}}
+    if ($npg_geo_local_{{sanitizeID .Host.ID}} = 1) {
         set $geo_blocked 0;
     }
-{{end}}
 {{end}}
 {{if .PriorityAllowConfigured}}
     # Priority Allow IPs/CIDRs - bypass geo restriction if matched
@@ -448,7 +452,7 @@
 
 {{if .UseFilterSubscription}}
     # Filter Subscription IP Blocking (shared geo block, one radix tree for all hosts)
-    set $filter_ip_check $filter_sub_ip;
+    set $filter_ip_check $filter_sub_ip{{with .FilterSubscriptionSet}}_{{.}}{{end}};
 {{- if $.GlobalTrustedIPs}}
     # Global trusted IPs bypass filter subscription IP blocking
     if ($trusted_ip_{{sanitizeID $.Host.ID}} = 1) {
@@ -606,9 +610,9 @@
 {{if .UseFilterSubscription}}
     # Filter Subscription User-Agent Blocking (shared map block)
 {{if and .BotFilter .BotFilter.Enabled}}
-    set $filter_ua_check "${priority_allow}${filter_sub_ua_blocked}";
+    set $filter_ua_check "${priority_allow}${filter_sub_ua_blocked{{with .FilterSubscriptionSet}}_{{.}}{{end}}}";
 {{else}}
-    set $filter_ua_check "${skip_security_for_acme}${filter_sub_ua_blocked}";
+    set $filter_ua_check "${skip_security_for_acme}${filter_sub_ua_blocked{{with .FilterSubscriptionSet}}_{{.}}{{end}}}";
 {{end}}
     if ($filter_ua_check = "01") {
         set $block_reason_var "filter_subscription";
@@ -715,6 +719,22 @@
         add_header Permissions-Policy "{{headerValue .SecurityHeaders.PermissionsPolicy}}" always;
         {{end}}
         {{end}}{{end}}{{end -}}
+{{- define "_waf_cache_range"}}{{if .Host.WAFEnabled}}
+        # With the WAF on, nginx answers no range request itself: the
+        # connector (1.0.5+) drops the client's Range, so a cached video or
+        # download could not be sought or resumed (#441). A request for part
+        # of a file goes to the backend instead, as on a host without a
+        # cache, and its answer is not stored.
+        proxy_set_header Range $http_range;
+        proxy_set_header If-Range $http_if_range;{{end}}{{end}}
+
+{{- /* Only for a location with add_header lines of its own: the first one in a
+       location drops the http-level security headers. */ -}}
+{{- define "_waf_accept_ranges"}}{{if .Host.WAFEnabled}}
+        # The connector also removes Accept-Ranges. Range requests reach the
+        # backend, so what it says about them is still true.
+        add_header Accept-Ranges $upstream_http_accept_ranges;{{end}}{{end}}
+
 {{- define "_basic_auth_strip"}}{{if and .BasicAuth (not .AccessList.PassAuth)}}
         # The access list's username and password are not passed on (#387).
         proxy_set_header Authorization "";{{end}}{{end}}

@@ -1,47 +1,29 @@
 package service
 
 import (
-	"net"
+	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 
 	"nginx-proxy-guard/internal/model"
+	"nginx-proxy-guard/internal/nginx"
 )
 
-// parseNginxErrorForHost extracts the failing host's domain from an nginx error message
-func parseNginxErrorForHost(errorMsg string) string {
-	// Pattern matches config filenames like "proxy_host_example_com.conf:123" or "/etc/nginx/conf.d/proxy_host_example_com.conf:123"
-	re := regexp.MustCompile(`proxy_host_([a-zA-Z0-9_-]+(?:_[a-zA-Z0-9_-]+)*)\.conf`)
-	matches := re.FindStringSubmatch(errorMsg)
-	if len(matches) > 1 {
-		// Convert underscores back to dots (filename uses underscores, domain uses dots)
-		return strings.ReplaceAll(matches[1], "_", ".")
-	}
-	return ""
-}
+// hostConfigFilename matches the config files of proxy and stream hosts.
+var hostConfigFilename = regexp.MustCompile(`(?:proxy|stream)_host_[a-zA-Z0-9._-]+?\.conf\b`)
 
-// findHostByID finds a host by ID in the hosts slice
-func findHostByID(hosts []model.ProxyHost, id string) *model.ProxyHost {
-	for i := range hosts {
-		if hosts[i].ID == id {
-			return &hosts[i]
-		}
-	}
-	return nil
-}
-
-// findHostByDomain finds which host in the results matches the given domain
-// Returns the index in the hosts slice, or -1 if not found
-func findHostByDomain(hosts []SyncHostResult, domain string) int {
-	domain = strings.ToLower(domain)
-	for i, host := range hosts {
-		for _, d := range host.DomainNames {
-			if strings.ToLower(d) == domain || strings.HasPrefix(strings.ToLower(d), domain+".") || strings.HasPrefix(domain, strings.ToLower(d)+".") {
-				return i
+// findHostByConfigError returns the host whose config file an nginx error
+// message names, or nil.
+func findHostByConfigError(hosts []model.ProxyHost, errorMsg string) *model.ProxyHost {
+	for _, file := range hostConfigFilename.FindAllString(errorMsg, -1) {
+		for i := range hosts {
+			if nginx.GetConfigFilename(&hosts[i]) == file {
+				return &hosts[i]
 			}
 		}
 	}
-	return -1
+	return nil
 }
 
 // mergeURIBlocks merges global and host-specific URI block settings
@@ -160,43 +142,21 @@ func filterBannedByFilterSubscription(banned []model.BannedIP, filterSubIPs []st
 	return filtered
 }
 
-// filterBannedByTrustedIPs removes banned IPs that match any trusted IP or fall within a trusted CIDR.
+// filterBannedByTrustedIPs removes the bans that lie within a trusted address or
+// range as a whole. A trusted address inside a banned range does not lift the
+// ban of the range: nginx lets the smaller entry win.
 func filterBannedByTrustedIPs(banned []model.BannedIP, trusted []string) []model.BannedIP {
-	exactTrusted := make(map[string]bool)
-	var trustedNets []*net.IPNet
+	var nets []netip.Prefix
 	for _, entry := range trusted {
-		if strings.Contains(entry, "/") {
-			_, network, err := net.ParseCIDR(entry)
-			if err == nil {
-				trustedNets = append(trustedNets, network)
-			}
-		} else {
-			exactTrusted[entry] = true
+		if p, ok := model.ParseIPRange(entry); ok {
+			nets = append(nets, p)
 		}
 	}
-
 	filtered := make([]model.BannedIP, 0, len(banned))
 	for _, b := range banned {
-		ip := strings.TrimSpace(b.IPAddress)
-		// Strip CIDR suffix if present (e.g., "1.2.3.4/32" → "1.2.3.4")
-		if idx := strings.Index(ip, "/"); idx > 0 {
-			ip = ip[:idx]
-		}
-		if exactTrusted[ip] {
+		ban, ok := model.ParseIPRange(b.IPAddress)
+		if ok && slices.ContainsFunc(nets, func(t netip.Prefix) bool { return t.Bits() <= ban.Bits() && t.Contains(ban.Addr()) }) {
 			continue
-		}
-		parsedIP := net.ParseIP(ip)
-		if parsedIP != nil {
-			skip := false
-			for _, network := range trustedNets {
-				if network.Contains(parsedIP) {
-					skip = true
-					break
-				}
-			}
-			if skip {
-				continue
-			}
 		}
 		filtered = append(filtered, b)
 	}

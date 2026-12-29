@@ -1,17 +1,20 @@
-import { useId, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
 import { ContributingRules } from './ContributingRules';
 import { RequestURIBlock } from './RequestURIBlock';
 import type { Log } from '../../../types/log';
 import type { URIMatchType } from '../../../types/security';
-import { formatBytes } from '../utils';
+import { formatBytes, isUnrecordedBlock, requestPath } from '../utils';
 import { fetchExploitRules } from '../../../api/exploit-rules';
+import { fetchWAFEventRules } from '../../../api/waf';
+import { matchedArgument } from './matchedArgument';
 import { usePermissions } from '../../../hooks/usePermissions';
 import { StatusCodeBadge, MethodBadge, BlockReasonBadge } from '../badges';
-import { Badge, Button, Field, IconInfo, Input, Section, SegmentedControl, Select } from '../../ui';
+import { Badge, Button, Field, IconInfo, Input, Notice, Section, SegmentedControl, Select } from '../../ui';
 import { OfferedLink } from '../../common/OfferedLink';
 import { ActionWell, DetailGrid, DetailItem } from './DetailParts';
+import { wafAction } from '../wafAction';
 
 // IP Ban Form
 interface BanIPFormProps {
@@ -92,7 +95,7 @@ export function BlockURIForm({
     <ActionWell title={t('blockURI.title')}>
       {!proxyHostId && log.host && <p className="text-caption text-fg-muted">{t('blockURI.loadingHost')}</p>}
       <DetailItem label={t('blockURI.pattern')} mono>
-        {log.request_uri}
+        {requestPath(log)}
       </DetailItem>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label={t('blockURI.matchType')}>
@@ -148,16 +151,34 @@ export function DisableRuleForm({
 }: DisableRuleFormProps) {
   const { t } = useTranslation('logs');
   const scopeValueId = useId();
+  // Shares ContributingRules' query. An event all of whose rules matched in
+  // one argument opens on that argument: narrower than the path, which for a
+  // form is often the whole site (/index.php).
+  const { data: event } = useQuery({
+    queryKey: ['waf-event-rules', log.id],
+    queryFn: () => fetchWAFEventRules(log.id, log.created_at),
+    enabled: !!log.id && !!log.created_at,
+    staleTime: 10_000,
+  });
+  const argument = event ? matchedArgument(event.rules) : '';
+  // Only a suggestion: a scope the operator chose before it arrived stays.
+  const touched = useRef(false);
+  useEffect(() => {
+    if (!argument || touched.current) return;
+    touched.current = true;
+    setRuleScope('param');
+    setScopeValue(argument);
+  }, [argument, setRuleScope, setScopeValue]);
   return (
     <ActionWell title={t('disableRule.title', { ruleId: log.rule_id })}>
       <Field
-        label={t('disableRule.scope', { defaultValue: '비활성화 범위' })}
+        label={t('disableRule.scope')}
         group
         hint={
           isGlobalDisable
             ? !log.host
-              ? t('disableRule.noHostInfo', { defaultValue: '호스트 정보가 없는 로그입니다. 전역 비활성화만 가능합니다.' })
-              : t('disableRule.globalDescription', { defaultValue: '이 정책은 모든 프록시 호스트에서 비활성화됩니다.' })
+              ? t('disableRule.noHostInfo')
+              : t('disableRule.globalDescription')
             : undefined
         }
       >
@@ -166,8 +187,8 @@ export function DisableRuleForm({
           value={isGlobalDisable ? 'global' : 'host'}
           onChange={(v) => setIsGlobalDisable(v === 'global')}
           options={[
-            { value: 'host', label: t('disableRule.perHost', { defaultValue: '이 호스트만' }), disabled: !log.host },
-            { value: 'global', label: t('disableRule.global', { defaultValue: '전역 비활성화 (모든 호스트)' }) },
+            { value: 'host', label: t('disableRule.perHost'), disabled: !log.host },
+            { value: 'global', label: t('disableRule.global') },
           ]}
         />
       </Field>
@@ -181,8 +202,9 @@ export function DisableRuleForm({
             block
             value={ruleScope}
             onChange={(mode) => {
+              touched.current = true;
               setRuleScope(mode);
-              setScopeValue(mode === 'uri' ? (log.request_uri?.split('?')[0] ?? '/') : '');
+              setScopeValue(mode === 'uri' ? (log.request_uri?.split('?')[0] ?? '/') : mode === 'param' ? argument : '');
             }}
             options={(['host', 'uri', 'param'] as const).map((mode) => ({
               value: mode,
@@ -195,7 +217,10 @@ export function DisableRuleForm({
         <Input
           id={scopeValueId}
           value={scopeValue}
-          onChange={(e) => setScopeValue(e.target.value)}
+          onChange={(e) => {
+            touched.current = true;
+            setScopeValue(e.target.value);
+          }}
           data-testid="disable-scope-value"
           aria-label={t('disableRule.narrowTitle')}
           placeholder={t(`disableRule.scopePlaceholder.${ruleScope}`)}
@@ -222,7 +247,7 @@ export function DisableRuleForm({
       </Field>
       <p className="text-caption text-fg-muted">
         {isGlobalDisable
-          ? <span>{t('disableRule.globalNote', { ruleId: log.rule_id, defaultValue: `정책 ${log.rule_id}이(가) 모든 호스트에서 비활성화됩니다.` })}</span>
+          ? <span>{t('disableRule.globalNote', { ruleId: log.rule_id })}</span>
           : (
             <span>
               <Trans
@@ -246,7 +271,7 @@ export function DisableRuleForm({
           {isPending
             ? t('disableRule.processing')
             : (isGlobalDisable
-              ? t('disableRule.submitGlobal', { ruleId: log.rule_id, defaultValue: '전역 비활성화' })
+              ? t('disableRule.submitGlobal', { ruleId: log.rule_id })
               : selectedRules.length > 1
                 ? t('disableRule.submitMany', { count: selectedRules.length })
                 : t('disableRule.submit', { ruleId: selectedRules[0] ?? log.rule_id }))}
@@ -267,7 +292,7 @@ const BOT_CATEGORY_KEY: Record<string, string> = {
 };
 
 function BlockReasonSummary({ log }: { log: Log }) {
-  const { t } = useTranslation('logs');
+  const { t } = useTranslation(['logs', 'exploitRules']);
   const { can, isLoading: permissionsLoading } = usePermissions();
   // The log stores the exploit rule's ID; its name lives in the rule list (#390).
   // Roles without waf:read keep seeing the ID alone.
@@ -281,7 +306,8 @@ function BlockReasonSummary({ log }: { log: Log }) {
 
   const ruleId = log.rule_id ? String(log.rule_id) : null;
   const exploitRule = log.block_reason === 'exploit_block' && log.exploit_rule && log.exploit_rule !== '-' ? log.exploit_rule : null;
-  const exploitRuleName = exploitRules?.categories?.flatMap((c) => c.rules ?? []).find((r) => r.id === exploitRule)?.name;
+  const storedName = exploitRules?.categories?.flatMap((c) => c.rules ?? []).find((r) => r.id === exploitRule)?.name;
+  const exploitRuleName = storedName && t(`exploitRules:rules.${storedName}.name`, { defaultValue: storedName });
   const hasDetails =
     (log.block_reason === 'waf' && ruleId) ||
     log.attack_type ||
@@ -292,7 +318,7 @@ function BlockReasonSummary({ log }: { log: Log }) {
   return (
     <Section
       level={4}
-      title={t('detail.blockReason', { defaultValue: '차단 원인' })}
+      title={t('detail.blockReason')}
       action={<BlockReasonBadge reason={log.block_reason} category={log.bot_category} />}
     >
       {hasDetails && (
@@ -304,7 +330,7 @@ function BlockReasonSummary({ log }: { log: Log }) {
           )}
           {log.attack_type && <DetailItem label={t('detail.attackType')}>{log.attack_type}</DetailItem>}
           {exploitRule && (
-            <DetailItem label={t('detail.exploitRule', { defaultValue: 'Exploit 규칙' })} className="col-span-2">
+            <DetailItem label={t('detail.exploitRule')} className="col-span-2">
               {exploitRuleName && <span className="block">{exploitRuleName}</span>}
               <span className={exploitRuleName ? 'block wrap-anywhere font-mono text-caption text-fg-muted' : 'block wrap-anywhere font-mono'}>
                 {exploitRule}
@@ -312,12 +338,12 @@ function BlockReasonSummary({ log }: { log: Log }) {
             </DetailItem>
           )}
           {log.block_reason === 'bot_filter' && log.bot_category && (
-            <DetailItem label={t('detail.botCategory', { defaultValue: '봇 분류' })}>
+            <DetailItem label={t('detail.botCategory')}>
               {t(`bots.${BOT_CATEGORY_KEY[log.bot_category] ?? log.bot_category}`, { defaultValue: log.bot_category })}
             </DetailItem>
           )}
           {log.block_reason === 'uri_block' && log.request_uri && (
-            <DetailItem label={t('detail.matchedURI', { defaultValue: '매칭된 URI' })} mono className="col-span-2">
+            <DetailItem label={t('detail.matchedURI')} mono className="col-span-2">
               {log.request_uri}
             </DetailItem>
           )}
@@ -331,15 +357,15 @@ function BlockReasonSummary({ log }: { log: Log }) {
 const WAF_EVENTS_WINDOW_MS = 60 * 60 * 1000;
 
 /**
- * A 403 NPG answered itself (no upstream) with no reason recorded. ModSecurity
- * blocks that way: it tags nothing in the access log, and the access line and
- * its audit event share no id to pair them by. So say what is known and point
- * at the WAF events of this address and host around that time.
+ * Points at the WAF events of this address and host around that time: they show what a
+ * request the WAF blocked matched, and may explain one that has no reason.
  */
-function UnrecordedBlockLine({ log, onLeave }: { log: Log; onLeave: (to: string) => void }) {
+function WAFEventsLine({ log, onLeave }: { log: Log; onLeave: (to: string) => void }) {
   const { t } = useTranslation('logs');
-  if (log.status_code !== 403 || (log.block_reason && log.block_reason !== 'none') || log.upstream_addr) return null;
+  const byWAF = log.block_reason === 'waf';
+  if (!byWAF && !isUnrecordedBlock(log)) return null;
   const params = new URLSearchParams();
+  if (byWAF && log.rule_id) params.set('rule_id', String(log.rule_id));
   if (log.client_ip) params.set('client_ip', log.client_ip);
   if (log.host) params.set('host', log.host);
   const at = new Date(log.timestamp).getTime();
@@ -355,13 +381,35 @@ function UnrecordedBlockLine({ log, onLeave }: { log: Log; onLeave: (to: string)
         <span>
           <Trans
             t={t}
-            i18nKey="detail.unrecordedBlock"
+            i18nKey={byWAF ? 'detail.wafBlock' : 'detail.unrecordedBlock'}
             components={{ events: <OfferedLink to={to} onNavigate={() => onLeave(to)} /> }}
           />
         </span>
       </p>
     </Section>
   );
+}
+
+// The lookup says whether the address is still blocked and what else stops it.
+function WhyBlockedLink({ log, onLeave }: { log: Log; onLeave: (to: string) => void }) {
+  const { t } = useTranslation('logs');
+  const blocked = (log.block_reason && log.block_reason !== 'none') || isUnrecordedBlock(log);
+  if (!blocked || !log.host || !log.client_ip) return null;
+  const to = `/waf/block-check?${new URLSearchParams({ host: log.host, ip: log.client_ip })}`;
+  return (
+    <p className="text-sm text-fg-muted">
+      <Trans t={t} i18nKey="detail.whyBlocked" components={{ check: <OfferedLink to={to} onNavigate={() => onLeave(to)} /> }} />
+    </p>
+  );
+}
+
+const BACKEND_ERRORS = [502, 503, 504];
+
+// What a gateway error means and what to check first.
+function BackendErrorLine({ log }: { log: Log }) {
+  const { t } = useTranslation('logs');
+  if (!log.upstream_addr || !log.status_code || !BACKEND_ERRORS.includes(log.status_code)) return null;
+  return <Notice tone="warning">{t(`detail.backendErrors.${log.status_code}`)}</Notice>;
 }
 
 // Access-log specific body: why it was blocked, the response, the backend, the client.
@@ -376,7 +424,9 @@ export function AccessLogBody({ log, onLeave }: { log: Log; onLeave: (to: string
   return (
     <>
       <BlockReasonSummary log={log} />
-      <UnrecordedBlockLine log={log} onLeave={onLeave} />
+      <WAFEventsLine log={log} onLeave={onLeave} />
+      <WhyBlockedLink log={log} onLeave={onLeave} />
+      <BackendErrorLine log={log} />
       <Section>
         <DetailGrid>
           <DetailItem label={t('detail.method')}>{log.request_method ? <MethodBadge method={log.request_method} /> : '-'}</DetailItem>
@@ -444,15 +494,7 @@ export function AccessLogBody({ log, onLeave }: { log: Log; onLeave: (to: string
 // ModSec-log specific body (identifying fields)
 export function ModsecLogBody({ log, children }: { log: Log; children?: ReactNode }) {
   const { t } = useTranslation('logs');
-  const action =
-    log.action_taken === 'excluded'
-      ? { tone: 'neutral' as const, label: t('table.logType.pass') }
-      : log.action_taken === 'blocked'
-        ? { tone: 'danger' as const, label: t('table.logType.blocked') }
-        : {
-            tone: 'warning' as const,
-            label: !log.action_taken || log.action_taken === 'logged' ? t('table.logType.logged') : log.action_taken,
-          };
+  const action = wafAction(log, t);
   return (
     <Section level={4} title={t('detail.ruleMessage')} action={<Badge tone={action.tone}>{action.label}</Badge>}>
       {log.rule_message && <p className="text-sm font-medium text-fg">{log.rule_message}</p>}

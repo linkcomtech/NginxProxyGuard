@@ -74,12 +74,6 @@ export default function DNSProviderForm({ provider, onClose, onSuccess }: DNSPro
     setTestResult(null)
     setTestError('')
     setError('')
-
-    if (hasExistingCredentials && !credentialsModified) {
-      setTestResult('success')
-      return
-    }
-
     setIsTesting(true)
 
     const data: CreateDNSProviderRequest = {
@@ -90,7 +84,8 @@ export default function DNSProviderForm({ provider, onClose, onSuccess }: DNSPro
     }
 
     try {
-      const result = await testDNSProvider(data)
+      // Nothing typed: the API tests the credentials it has stored.
+      const result = await testDNSProvider(provider && hasExistingCredentials && !credentialsModified ? { id: provider.id } : data)
       if (result.success) {
         setTestResult('success')
       } else {
@@ -226,7 +221,8 @@ export default function DNSProviderForm({ provider, onClose, onSuccess }: DNSPro
                 <option value="infomaniak">Infomaniak (DynDNS)</option>
                 <option value="ionos">IONOS</option>
                 <option value="ovh">OVHcloud</option>
-                <option value="manual">{t('dnsProviders.types.manual')}</option>
+                {/* Issues nothing; only a provider saved as this type still shows it. */}
+                {providerType === 'manual' && <option value="manual">{t('dnsProviders.types.manual')}</option>}
               </Select>
             </Field>
           </Section>

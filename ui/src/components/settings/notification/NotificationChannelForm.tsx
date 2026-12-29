@@ -179,8 +179,8 @@ export function NotificationChannelForm({ channel, events, serverZone, zoneMisma
                     onChange={(e) => setForm({ ...form, type: e.target.value as NotificationChannelType, config: {} })}
                   >
                     <option value="webhook">{tr('notifications.types.webhook')}</option>
-                    <option value="discord">Discord</option>
-                    <option value="telegram">Telegram</option>
+                    <option value="discord">{tr('notifications.types.discord')}</option>
+                    <option value="telegram">{tr('notifications.types.telegram')}</option>
                   </Select>
                 </Field>
               </div>
@@ -444,13 +444,16 @@ export function NotificationChannelForm({ channel, events, serverZone, zoneMisma
                 </Field>
               </div>
 
-              <CheckRow
-                testId="notify-rich-format"
-                checked={form.rich_format}
-                onChange={(v) => setForm({ ...form, rich_format: v })}
-                label={tr('notifications.fields.richFormat')}
-                note={tr(`notifications.fields.richFormatHint.${form.type}`)}
-              />
+              {/* A webhook has no formatting of its own to switch. */}
+              {form.type !== 'webhook' && (
+                <CheckRow
+                  testId="notify-rich-format"
+                  checked={form.rich_format}
+                  onChange={(v) => setForm({ ...form, rich_format: v })}
+                  label={tr('notifications.fields.richFormat')}
+                  note={tr(`notifications.fields.richFormatHint.${form.type}`)}
+                />
+              )}
 
               <Field label={tr('notifications.fields.template')} hint={tr('notifications.fields.templateHint')}>
                 <Input

@@ -180,7 +180,12 @@ export default function CertificateList() {
   };
 
   const handleRenew = async (cert: Certificate) => {
-    if (!(await confirm({ title: t('messages.renewConfirm'), confirmLabel: t('list.renew') }))) return;
+    const title = t('messages.renewConfirm', { name: cert.domain_names[0] ?? '' });
+    if (await confirm({ title, confirmLabel: t('list.renew') })) await order(cert);
+  };
+
+  // Renews a certificate, or orders one again that could not be obtained.
+  const order = async (cert: Certificate) => {
     setNotice(null);
 
     if (cert.provider === 'letsencrypt') {
@@ -208,7 +213,8 @@ export default function CertificateList() {
   const handleDownload = async (certId: string) => {
     setDownloadingCertId(certId);
     try {
-      await downloadCertificate(certId, 'all');
+      // The archive holds the private key, which the server gives to writers only.
+      await downloadCertificate(certId, canWrite ? 'all' : 'fullchain');
     } catch (err) {
       setNotice({ type: 'error', message: err instanceof Error ? err.message : t('messages.downloadError') });
     } finally {
@@ -284,6 +290,7 @@ export default function CertificateList() {
             onView={() => setSelectedCertId(cert.id)}
             onUpdate={() => setUpdatingCertId(cert.id)}
             onRenew={() => handleRenew(cert)}
+            onRetry={() => order(cert)}
             onDownload={() => handleDownload(cert.id)}
             onDelete={() => handleDelete(cert)}
             onDismissError={() => clearErrorMutation.mutate(cert.id)}

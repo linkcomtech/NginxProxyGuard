@@ -34,6 +34,25 @@ func resolveCloneContainerBinding(srcName, srcNetwork, reqName, reqNetwork *stri
 	return srcName, srcNetwork
 }
 
+// validateCloneRequest checks the names and the backend a clone is asked to have.
+func validateCloneRequest(req *model.CloneProxyHostRequest, names []string, stream bool) error {
+	for _, name := range names {
+		valid := model.ValidateDomainName(name)
+		if stream {
+			valid = model.ValidateStreamName(name)
+		}
+		if !valid {
+			return fmt.Errorf("invalid proxy name format: %s", name)
+		}
+	}
+	// The address of a container is looked up, whatever is sent with its name.
+	container := req.ForwardContainerName != nil && *req.ForwardContainerName != ""
+	if host := model.NormalizeForwardHost(req.ForwardHost); !container && host != "" && !model.ValidateHostnameOrIP(host) {
+		return fmt.Errorf("invalid forward_host format")
+	}
+	return validateForwardScheme(req.ForwardScheme)
+}
+
 // ErrCloneNotApplied is Clone's answer when nginx refused the clone's config
 // once its copied settings were in it. The clone is deleted again, so nothing
 // is left behind that the running config does not carry (#362); the error
@@ -69,14 +88,15 @@ func (s *ProxyHostService) Clone(ctx context.Context, sourceID string, req *mode
 	if len(validDomains) == 0 {
 		return nil, fmt.Errorf("at least one valid domain name is required")
 	}
+	// What the request sets is checked as for a new host. What the source has
+	// was, or is older than the check.
+	if err := validateCloneRequest(req, validDomains, source.IsStream()); err != nil {
+		return nil, err
+	}
 
 	// Check for duplicate domains
-	existingDomains, err := s.repo.CheckDomainExists(ctx, validDomains, "")
-	if err != nil {
-		return nil, fmt.Errorf("failed to check domain existence: %w", err)
-	}
-	if len(existingDomains) > 0 {
-		return nil, fmt.Errorf("domain(s) already exist: %v", existingDomains)
+	if err := s.checkDomainsFree(ctx, validDomains, nil); err != nil {
+		return nil, err
 	}
 
 	// Prepare certificate_id and SSL settings based on request
@@ -277,8 +297,10 @@ func (s *ProxyHostService) Clone(ctx context.Context, sourceID string, req *mode
 		}
 	}
 
-	// Clone related configurations
-	if err := s.cloneRelatedConfigs(ctx, sourceID, newHost.ID); err != nil {
+	// Clone related configurations. With a server list the host's own address is
+	// not used, so a clone that was given another address gets that one, no list.
+	sameBackend := newHost.ForwardHost == source.ForwardHost && newHost.ForwardPort == source.ForwardPort
+	if err := s.cloneRelatedConfigs(ctx, sourceID, newHost.ID, sameBackend); err != nil {
 		// Rollback: delete the newly created host
 		log.Printf("[WARN] Failed to clone related configs, rolling back: %v", err)
 		if delErr := s.Delete(ctx, newHost.ID); delErr != nil {
@@ -402,7 +424,7 @@ func (s *ProxyHostService) sslOnlyAuthProvider(ctx context.Context, id string) s
 }
 
 // cloneRelatedConfigs copies all related configurations from source to target host
-func (s *ProxyHostService) cloneRelatedConfigs(ctx context.Context, sourceID, targetID string) error {
+func (s *ProxyHostService) cloneRelatedConfigs(ctx context.Context, sourceID, targetID string, withUpstream bool) error {
 	// Clone GeoRestriction
 	if s.geoRepo != nil {
 		geo, err := s.geoRepo.GetByProxyHostID(ctx, sourceID)
@@ -531,7 +553,7 @@ func (s *ProxyHostService) cloneRelatedConfigs(ctx context.Context, sourceID, ta
 	}
 
 	// Clone Upstream
-	if s.upstreamRepo != nil {
+	if s.upstreamRepo != nil && withUpstream {
 		up, err := s.upstreamRepo.GetByProxyHostID(ctx, sourceID)
 		if err != nil {
 			log.Printf("[Clone] Failed to get upstream: %v", err)
@@ -586,6 +608,24 @@ func (s *ProxyHostService) cloneRelatedConfigs(ctx context.Context, sourceID, ta
 				log.Printf("[Clone] Failed to clone URI block: %v", err)
 			}
 		}
+	}
+
+	// Clone cloud provider blocking. It shares the geo row, but not its request.
+	if s.cloudProviderRepo != nil {
+		cloud, err := s.cloudProviderRepo.GetCloudProviderBlockingSettings(ctx, sourceID)
+		if err != nil {
+			log.Printf("[Clone] Failed to get cloud provider blocking: %v", err)
+		} else if cloud != nil && (len(cloud.BlockedProviders) > 0 || cloud.CloudDisableGlobal) {
+			if err := s.cloudProviderRepo.SetCloudProviderBlockingSettings(ctx, targetID, cloud); err != nil {
+				log.Printf("[Clone] Failed to clone cloud provider blocking: %v", err)
+			}
+		}
+	}
+
+	// Exploit rule exceptions, block lists left out for the host, log
+	// collection rules, its own CAPTCHA keys and the outage alert switch.
+	if err := s.repo.CopyOwnRows(ctx, sourceID, targetID); err != nil {
+		log.Printf("[Clone] Failed to clone the host's remaining settings: %v", err)
 	}
 
 	// Clone WAF Rule Exclusions

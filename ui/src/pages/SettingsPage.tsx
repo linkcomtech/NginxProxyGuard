@@ -19,6 +19,7 @@ import UserManager from '../components/settings/UserManager'
 import ErrorPageSettings from '../components/settings/error-pages/ErrorPageSettings'
 import { usePermissions } from '../hooks/usePermissions'
 import { NoPermissionPage } from '../components/shell/RouteGuard'
+import { AutoBanTabs } from '../components/shell/PageTrail'
 
 type SubTab =
   | 'global'
@@ -68,11 +69,15 @@ export default function SettingsPage({ subTab }: { subTab: SubTab }) {
           { key: 'geoip' as SubTab, label: t('subTabs.settings.geoip') },
           { key: 'botfilter' as SubTab, label: t('subTabs.settings.botfilter') },
           { key: 'waf-auto-ban' as SubTab, label: t('subTabs.settings.wafAutoBan') },
-          { key: 'filter-subscriptions' as SubTab, label: t('subTabs.settings.filterSubscriptions') },
           { key: 'trusted-proxies' as SubTab, label: t('subTabs.settings.trustedProxies') },
           { key: 'dns-entries' as SubTab, label: t('subTabs.settings.dnsEntries') },
         ]
         : [],
+    },
+    {
+      // Listed under Blocking; its API is the WAF area's.
+      label: t('subTabs.settings.filterSubscriptions'),
+      items: canArea('waf') ? [{ key: 'filter-subscriptions' as SubTab, label: t('subTabs.settings.filterSubscriptions') }] : [],
     },
     {
       label: t('subTabs.settings.groups.access'),
@@ -111,6 +116,7 @@ export default function SettingsPage({ subTab }: { subTab: SubTab }) {
 
   return (
     <div className="space-y-6">
+      {subTab === 'waf-auto-ban' && <AutoBanTabs />}
       {subTab === 'global' && <GlobalSettings />}
       {subTab === 'captcha' && <ChallengeSettings />}
       {subTab === 'geoip' && <GeoIPSettings />}

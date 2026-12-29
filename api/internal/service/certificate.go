@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"nginx-proxy-guard/internal/dnsentry"
 	"nginx-proxy-guard/internal/model"
 	"nginx-proxy-guard/internal/repository"
 	"nginx-proxy-guard/pkg/acme"
@@ -23,7 +26,7 @@ import (
 
 // CertificateReadyCallback is called when a certificate is successfully issued
 // It receives the certificate ID and should regenerate nginx configs for affected proxy hosts
-type CertificateReadyCallback func(ctx context.Context, certificateID string) error
+type CertificateReadyCallback func(ctx context.Context, certificateID string, first bool) error
 
 type CertificateService struct {
 	repo               *repository.CertificateRepository
@@ -40,6 +43,32 @@ type CertificateService struct {
 	// process. It is the concurrency guard that always applies — the Redis
 	// lock in Renew only covers the cross-instance case and Valkey is optional.
 	renewalInflight sync.Map
+	// published looks a name up in public DNS (dnsentry.Published); nil when the
+	// certificate authority is not a public one.
+	published publishedFunc
+}
+
+// publishedFunc returns a name's addresses in public DNS; known is false when
+// that could not be found out.
+type publishedFunc func(ctx context.Context, name string) (addrs []netip.Addr, known bool)
+
+// checkable reports why a certificate authority could not check these names
+// over HTTP, nil when it could or when that is not known: an order that is bound
+// to fail costs one of the five a name may fail in an hour.
+func checkable(ctx context.Context, published publishedFunc, names []string) error {
+	if published == nil {
+		return nil
+	}
+	for _, name := range names {
+		addrs, known := published(ctx, name)
+		if known && len(addrs) == 0 {
+			return fmt.Errorf("no address in DNS for %s", name)
+		}
+		if known && !slices.ContainsFunc(addrs, func(a netip.Addr) bool { return !model.IsHomeAddress(a) }) {
+			return fmt.Errorf("only private addresses in DNS for %s: the certificate authority cannot reach them", name)
+		}
+	}
+	return nil
 }
 
 // CertificateInUseChecker reports how many proxy hosts and redirect hosts
@@ -66,7 +95,7 @@ func NewCertificateService(
 	defaultACMEEmail string,
 	redisCache *cache.RedisClient,
 ) *CertificateService {
-	return &CertificateService{
+	s := &CertificateService{
 		repo:               repo,
 		dnsRepo:            dnsRepo,
 		systemSettingsRepo: systemSettingsRepo,
@@ -74,6 +103,11 @@ func NewCertificateService(
 		defaultACMEEmail:   defaultACMEEmail,
 		redisCache:         redisCache,
 	}
+	// An authority of the operator's own may know names public DNS does not.
+	if os.Getenv(acme.DirectoryURLVariable) == "" {
+		s.published = dnsentry.Published
+	}
+	return s
 }
 
 // getACMEService creates an ACME service with current settings from database
@@ -107,10 +141,11 @@ func (s *CertificateService) SetCertificateReadyCallback(cb CertificateReadyCall
 }
 
 // notifyCertificateReady calls the callback if set
-func (s *CertificateService) notifyCertificateReady(certID string) {
+// first: its hosts have been without it until now.
+func (s *CertificateService) notifyCertificateReady(certID string, first bool) {
 	if s.onCertReady != nil {
 		ctx := context.Background()
-		if err := s.onCertReady(ctx, certID); err != nil {
+		if err := s.onCertReady(ctx, certID, first); err != nil {
 			log.Printf("Failed to regenerate configs for certificate %s: %v", certID, err)
 		}
 	}
@@ -127,8 +162,19 @@ func hasWildcardDomain(domains []string) bool {
 	return false
 }
 
-// Create initiates certificate creation based on provider type
+// Create stores a certificate and starts obtaining it in the background.
 func (s *CertificateService) Create(ctx context.Context, req *model.CreateCertificateRequest) (*model.Certificate, error) {
+	cert, err := s.Prepare(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	s.Start(cert, req.ValidityDays)
+	return cert, nil
+}
+
+// Prepare checks a certificate request and stores the certificate as pending
+// without obtaining it yet: a host can be saved with its ID first.
+func (s *CertificateService) Prepare(ctx context.Context, req *model.CreateCertificateRequest) (*model.Certificate, error) {
 	// Set defaults
 	if req.Provider == "" {
 		req.Provider = model.CertProviderLetsEncrypt
@@ -177,21 +223,65 @@ func (s *CertificateService) Create(ctx context.Context, req *model.CreateCertif
 	if err != nil {
 		return nil, fmt.Errorf("failed to create certificate record: %w", err)
 	}
+	return cert, nil
+}
 
-	// Process based on provider type
-	switch req.Provider {
+// Start obtains a prepared certificate in the background. validityDays is for
+// a self-signed one; 0 means a year.
+func (s *CertificateService) Start(cert *model.Certificate, validityDays int) {
+	switch cert.Provider {
 	case model.CertProviderLetsEncrypt:
-		go s.obtainLetsEncryptCert(cert.ID, req.DomainNames, req.DNSProviderID)
-
+		go s.obtainLetsEncryptCert(cert.ID, []string(cert.DomainNames), cert.DNSProviderID)
 	case model.CertProviderSelfSigned:
-		validityDays := req.ValidityDays
 		if validityDays <= 0 {
 			validityDays = 365
 		}
-		go s.generateSelfSignedCert(cert.ID, req.DomainNames, validityDays)
+		go s.generateSelfSignedCert(cert.ID, []string(cert.DomainNames), validityDays)
 	}
+}
 
-	return cert, nil
+// acmeAccount returns the account an earlier certificate was ordered with at
+// the same authority, or nil. Let's Encrypt allows ten new accounts per address
+// in three hours, which a dozen hosts added in a row would use up.
+func (s *CertificateService) acmeAccount(ctx context.Context, acmeService *acme.Service) *acme.ACMEUser {
+	accounts, err := s.repo.RecentACMEAccounts(ctx)
+	if err != nil {
+		log.Printf("[CertificateService] Could not look for an earlier ACME account, a new one is registered: %v", err)
+		return nil
+	}
+	for _, account := range accounts {
+		var user acme.ACMEUser
+		if err := user.FromJSON(account); err == nil && user.GetPrivateKey() != nil && acmeService.AccountMatchesDirectory(&user) {
+			return &user
+		}
+	}
+	return nil
+}
+
+// orderCertificate orders with an existing account, and with a new one when the
+// authority no longer knows it. The account is returned after a failed order too.
+func orderCertificate(existing *acme.ACMEUser, order func(*acme.ACMEUser) (*acme.CertificateResult, *acme.ACMEUser, error)) (*acme.CertificateResult, *acme.ACMEUser, error) {
+	result, user, err := order(existing)
+	if err != nil && existing != nil && acme.IsUnknownAccount(err) {
+		return order(nil)
+	}
+	return result, user, err
+}
+
+// keepACMEAccount stores the account a certificate was ordered with, for its
+// renewals and the next new certificate. It has its own statement so that no
+// other write can blank it (#253); losing it only costs a registration.
+func (s *CertificateService) keepACMEAccount(ctx context.Context, certID string, user *acme.ACMEUser) {
+	if user == nil || user.Registration == nil {
+		return
+	}
+	account, err := user.ToJSON()
+	if err == nil {
+		err = s.repo.SetAcmeAccount(ctx, certID, account)
+	}
+	if err != nil {
+		log.Printf("[CertificateService] Failed to store ACME account for %s: %v", certID, err)
+	}
 }
 
 // obtainLetsEncryptCert runs in background to obtain Let's Encrypt certificate
@@ -215,6 +305,7 @@ func (s *CertificateService) obtainLetsEncryptCert(certID string, domains []stri
 
 	var result *acme.CertificateResult
 	var user *acme.ACMEUser
+	existing := s.acmeAccount(ctx, acmeService)
 
 	if dnsProviderID != nil {
 		// Use DNS-01 challenge
@@ -229,7 +320,10 @@ func (s *CertificateService) obtainLetsEncryptCert(certID string, domains []stri
 		s.addCertLog(certID, "info", fmt.Sprintf("DNS provider: %s (%s)", dnsProvider.Name, dnsProvider.ProviderType), "challenge")
 		s.addCertLog(certID, "info", "Requesting certificate from Let's Encrypt...", "acme")
 
-		result, user, err = acmeService.ObtainCertificate(acmeEmail, domains, dnsProvider, nil, cert.KeyType)
+		result, user, err = orderCertificate(existing, func(u *acme.ACMEUser) (*acme.CertificateResult, *acme.ACMEUser, error) {
+			return acmeService.ObtainCertificate(acmeEmail, domains, dnsProvider, u, cert.KeyType)
+		})
+		s.keepACMEAccount(ctx, certID, user)
 		if err != nil {
 			s.updateCertError(ctx, certID, diagnoseDNS01Error(err, dnsProvider.ProviderType))
 			return
@@ -237,10 +331,16 @@ func (s *CertificateService) obtainLetsEncryptCert(certID string, domains []stri
 	} else {
 		// Use HTTP-01 challenge (no DNS provider needed)
 		s.addCertLog(certID, "info", "Using HTTP-01 challenge method", "challenge")
+		if err := checkable(ctx, s.published, domains); err != nil {
+			s.addCertLog(certID, "warn", err.Error(), "validation")
+		}
 		s.addCertLog(certID, "info", "Requesting certificate from Let's Encrypt...", "acme")
 		s.addCertLog(certID, "warn", "Make sure the domain points to this server and port 80 is accessible", "validation")
 
-		result, user, err = acmeService.ObtainCertificateHTTP(acmeEmail, domains, nil, cert.KeyType)
+		result, user, err = orderCertificate(existing, func(u *acme.ACMEUser) (*acme.CertificateResult, *acme.ACMEUser, error) {
+			return acmeService.ObtainCertificateHTTP(acmeEmail, domains, u, cert.KeyType)
+		})
+		s.keepACMEAccount(ctx, certID, user)
 		if err != nil {
 			s.updateCertError(ctx, certID, fmt.Sprintf("failed to obtain certificate via HTTP-01: %v", err))
 			return
@@ -265,9 +365,6 @@ func (s *CertificateService) obtainLetsEncryptCert(certID string, domains []stri
 		return
 	}
 
-	// Serialize ACME user for later renewal
-	acmeAccount, _ := user.ToJSON()
-
 	// Update certificate record
 	s.addCertLog(certID, "info", "Updating certificate record...", "finalize")
 	now := time.Now()
@@ -279,22 +376,11 @@ func (s *CertificateService) obtainLetsEncryptCert(certID string, domains []stri
 	cert.IssuedAt = &now
 	cert.CertificatePath = &certPath
 	cert.PrivateKeyPath = &keyPath
-	cert.AcmeAccount = acmeAccount
 	cert.ErrorMessage = nil
 
 	if err := s.repo.UpdateWithMaterial(ctx, cert); err != nil {
 		s.updateCertError(ctx, certID, fmt.Sprintf("failed to update certificate: %v", err))
 		return
-	}
-
-	// The ACME account is stored separately (it has its own statement so no
-	// other write can blank it). Losing it does not invalidate the certificate,
-	// it only forces the next renewal to register a new account, so a failure
-	// here is logged rather than failing the issuance.
-	if len(acmeAccount) > 0 {
-		if err := s.repo.SetAcmeAccount(ctx, certID, acmeAccount); err != nil {
-			log.Printf("[CertificateService] Failed to store ACME account for %s: %v", certID, err)
-		}
 	}
 
 	s.addCertLog(certID, "success", fmt.Sprintf("Certificate issued successfully! Expires: %s", result.ExpiresAt.Format("2006-01-02")), "complete")
@@ -303,7 +389,7 @@ func (s *CertificateService) obtainLetsEncryptCert(certID string, domains []stri
 	s.saveHistory(cert, "issued", "success", fmt.Sprintf("Certificate issued for %v", []string(cert.DomainNames)))
 
 	// Notify that certificate is ready - regenerate nginx configs for proxy hosts using this cert
-	s.notifyCertificateReady(certID)
+	s.notifyCertificateReady(certID, true)
 }
 
 // generateSelfSignedCert generates a self-signed certificate
@@ -363,7 +449,7 @@ func (s *CertificateService) generateSelfSignedCert(certID string, domains []str
 	s.saveHistory(cert, "issued", "success", fmt.Sprintf("Self-signed certificate created for %v", []string(cert.DomainNames)))
 
 	// Notify that certificate is ready - regenerate nginx configs for proxy hosts using this cert
-	s.notifyCertificateReady(certID)
+	s.notifyCertificateReady(certID, true)
 }
 
 // UploadCustom uploads a custom certificate
@@ -483,7 +569,7 @@ func (s *CertificateService) UpdateCustom(ctx context.Context, certID string, re
 	}
 
 	// Notify that certificate is ready - regenerate nginx configs
-	s.notifyCertificateReady(certID)
+	s.notifyCertificateReady(certID, false)
 
 	return cert, nil
 }

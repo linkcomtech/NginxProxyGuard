@@ -179,6 +179,41 @@ func URL(raw string) string {
 	return u.Scheme + "://" + host + u.Path
 }
 
+// Keys returns raw without what a key is usually given in: the user before the
+// host and the query, of which only the names of its values are left. The rest
+// still says which address it is.
+func Keys(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return Placeholder
+	}
+	if u.User == nil && u.RawQuery == "" {
+		return raw
+	}
+	u.User = nil
+	params := strings.Split(u.RawQuery, "&")
+	for i, p := range params {
+		name, value, named := strings.Cut(p, "=")
+		switch {
+		case named && value != "":
+			params[i] = name + "=" + Placeholder
+		case !named && p != "": // list.txt?KEY
+			params[i] = Placeholder
+		}
+	}
+	u.RawQuery = strings.Join(params, "&")
+	return u.String()
+}
+
+// addresses matches a web address in a text, also one written with Go's %q.
+var addresses = regexp.MustCompile(`(?i)https?://(?:[^\s"\\]|\\.)+`)
+
+// Addresses returns text with Keys applied to every web address in it. net/http
+// and net/url quote the address in front of the cause of an error.
+func Addresses(text string) string {
+	return addresses.ReplaceAllStringFunc(text, Keys)
+}
+
 // hostOnly reports whether nothing follows the host of u.
 func hostOnly(u *url.URL) bool {
 	return (u.Path == "" || u.Path == "/") && u.RawQuery == "" && u.Fragment == ""

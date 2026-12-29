@@ -46,14 +46,14 @@ export function ForwardSection({
     <Section
       title={
         <span className="inline-flex items-center">
-          {isStream ? t('form.basic.streamUpstream') : t('form.basic.forwardHost')}
+          {t('form.basic.streamUpstream')}
           <HelpTip contentKey="help.forwardHost" />
         </span>
       }
     >
       {!isStream && (
         <p className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-          <code className={chip}>{formData.domain_names[0] || 'your-domain.com'}</code>
+          <code className={chip}>{formData.domain_names[0] || 'example.com'}</code>
           <IconChevronRight size={16} className="text-fg-subtle" />
           <code className={chip}>
             {formData.forward_scheme}://{formatHostPort(formData.forward_host || 'host', portInput || '??')}

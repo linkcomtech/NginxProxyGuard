@@ -36,6 +36,10 @@ type Services struct {
 	Security           *service.SecurityService
 	Settings           *service.SettingsService
 	GeoIP              *service.GeoIPService
+	BlockCheck         *service.BlockCheckService
+	WAFObservation     *service.WAFObservationService
+	HostMonitor        *service.HostMonitor // nil when switched off
+	AutoHTTPS          *service.AutoHTTPS
 	CloudProvider      *service.CloudProviderService
 	GeoIPScheduler     *service.GeoIPScheduler
 	LogCollector       *service.LogCollector
@@ -120,6 +124,7 @@ func InitServices(
 	svcs.UserAdmin = service.NewUserAdminService(repos.User, repos.Role)
 	svcs.SSO = service.NewSSOService(repos.SSO, repos.User, repos.Role, svcs.Auth, svcs.Audit)
 	svcs.Notification = service.NewNotificationService(repos.Notification)
+	svcs.HostMonitor = newHostMonitor(repos, svcs.Notification, cfg.NginxContainer)
 	svcs.NotifyDispatcher = service.NewNotificationDispatcher(repos.Notification, svcs.Notification)
 
 	svcs.DockerStats = service.NewDockerStatsService()
@@ -138,6 +143,7 @@ func InitServices(
 		redisCache,
 		svcs.NginxReloader,
 	)
+	svcs.Security.SetBackendDial(backendAccepts(cfg.NginxContainer))
 
 	svcs.Settings = service.NewSettingsService(
 		repos.GlobalSettings,
@@ -156,6 +162,8 @@ func InitServices(
 	)
 
 	svcs.GeoIP = service.NewGeoIPServiceWithCache(redisCache)
+	svcs.BlockCheck = service.NewBlockCheckService(repos.BlockCheck, repos.ProxyHost, repos.FilterSubscription, repos.WAF, svcs.ProxyHost, svcs.GeoIP)
+	svcs.WAFObservation = service.NewWAFObservationService(repos.BlockCheck, repos.ProxyHost, repos.WAF, repos.Log, repos.RateLimit, repos.SystemSettings, svcs.ProxyHost)
 
 	svcs.CloudProvider = service.NewCloudProviderService(repos.CloudProvider)
 
@@ -168,6 +176,7 @@ func InitServices(
 	// the disabled placeholder maps every address to "--", which the country
 	// whitelist allows (#272).
 	svcs.GeoIPScheduler.SetNginxReloader(nginxManager)
+	svcs.GeoIPScheduler.SetHostSync(svcs.ProxyHost.SyncAllConfigs)
 
 	if cfg.LogCollection {
 		svcs.LogCollector = service.NewLogCollector(
@@ -267,6 +276,8 @@ func wireServiceCallbacks(svcs *Services, repos *Repositories) {
 	svcs.Security.SetSystemSettingsRepo(repos.SystemSettings)
 	// ProxyHost: resolve docker container-name targets to their current IP (#150).
 	svcs.ProxyHost.SetContainerResolver(svcs.DockerStats)
+	svcs.AutoHTTPS = service.NewAutoHTTPS(svcs.ProxyHost, svcs.Certificate, repos.Certificate, repos.DNSProvider, repos.CloudflareTunnel, repos.SystemSettings)
+	svcs.AutoHTTPS.SetAudit(svcs.Audit)
 	// AuthProvider: same resolver for container-backed verify endpoints (#181).
 	svcs.AuthProvider.SetContainerResolver(svcs.DockerStats)
 	// ProxyHost: immediate first DDNS sync after a host opts in (#157 follow-up).
@@ -297,12 +308,16 @@ func wireServiceCallbacks(svcs *Services, repos *Repositories) {
 	// otherwise starve user API mutex acquisitions). Each regen run runs in
 	// its own goroutine with a bounded timeout; if it overruns, the next
 	// host edit will pick up the new cert anyway.
-	svcs.Certificate.SetCertificateReadyCallback(func(_ context.Context, certificateID string) error {
+	svcs.Certificate.SetCertificateReadyCallback(func(_ context.Context, certificateID string, first bool) error {
 		go func(certID string) {
-			runCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			// Long enough to wait for its turn: several certificates may arrive at once,
+			// and nginx takes them one by one.
+			runCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
 			log.Printf("Certificate %s is ready, regenerating nginx configs for affected proxy/redirect hosts", certID)
-			if err := svcs.ProxyHost.RegenerateConfigsForCertificate(runCtx, certID); err != nil {
+			defer svcs.AutoHTTPS.Served(certID)
+			svcs.AutoHTTPS.Arrived(runCtx, certID)
+			if err := svcs.ProxyHost.RegenerateConfigsForCertificate(runCtx, certID, first); err != nil {
 				log.Printf("Failed to regenerate configs for certificate %s: %v", certID, err)
 			}
 		}(certificateID)

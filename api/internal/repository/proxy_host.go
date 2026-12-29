@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
 
 	"nginx-proxy-guard/internal/database"
 	"nginx-proxy-guard/internal/model"
@@ -134,7 +135,7 @@ func (r *ProxyHostRepository) Create(ctx context.Context, req *model.CreateProxy
 	// Set default block_exploits_exceptions when block_exploits is enabled
 	blockExploitsExceptions := req.BlockExploitsExceptions
 	if req.BlockExploits && blockExploitsExceptions == "" {
-		blockExploitsExceptions = "^/wp-json/\n^/api/v1/challenge/\n^/webapi/"
+		blockExploitsExceptions = strings.Join(model.NewHostExploitPaths, "\n")
 	}
 
 	// Set default cache TTL if not provided
@@ -662,7 +663,11 @@ func (r *ProxyHostRepository) Update(ctx context.Context, id string, req *model.
 			auth_provider_id = $45,
 			auth_bypass_paths = $46,
 			waf_use_global = $47,
-			tags = $48
+			tags = $48,
+			waf_since = CASE WHEN (waf_enabled, waf_mode, waf_paranoia_level, waf_anomaly_threshold, waf_use_global)
+				IS DISTINCT FROM ($27::boolean, $28::varchar, $29::integer, $30::integer, $47::boolean) THEN now() ELSE waf_since END,
+			ssl_force_https_pending = ssl_force_https_pending AND $16::boolean AND NOT $17::boolean
+				AND certificate_id IS NOT DISTINCT FROM $20::uuid
 		WHERE id = $43
 		RETURNING updated_at
 	`
@@ -993,4 +998,40 @@ func (r *ProxyHostRepository) ListLegacyZoneRefUses(ctx context.Context) ([]Lega
 		uses = append(uses, u)
 	}
 	return uses, rows.Err()
+}
+
+// copyOwnRowsSQL copies what a host has of its own in tables no other part of
+// Clone reads. $1 is the source, $2 the clone.
+var copyOwnRowsSQL = []string{
+	`INSERT INTO host_exploit_rule_exclusions (proxy_host_id, rule_id, uri_pattern, reason, disabled_by)
+	 SELECT $2, rule_id, uri_pattern, reason, disabled_by FROM host_exploit_rule_exclusions WHERE proxy_host_id = $1`,
+	`INSERT INTO filter_subscription_host_exclusions (subscription_id, proxy_host_id)
+	 SELECT subscription_id, $2 FROM filter_subscription_host_exclusions WHERE proxy_host_id = $1
+	 ON CONFLICT DO NOTHING`,
+	`INSERT INTO proxy_host_log_rules (proxy_host_id, skip_all, skip_statuses, skip_methods, skip_paths)
+	 SELECT $2, skip_all, skip_statuses, skip_methods, skip_paths FROM proxy_host_log_rules WHERE proxy_host_id = $1
+	 ON CONFLICT DO NOTHING`,
+	`INSERT INTO challenge_configs (proxy_host_id, enabled, challenge_type, site_key, secret_key, token_validity, min_score, apply_to, page_title, page_message, theme)
+	 SELECT $2, enabled, challenge_type, site_key, secret_key, token_validity, min_score, apply_to, page_title, page_message, theme
+	 FROM challenge_configs WHERE proxy_host_id = $1
+	 ON CONFLICT DO NOTHING`,
+	`INSERT INTO proxy_host_monitor (proxy_host_id, alerts)
+	 SELECT $2, alerts FROM proxy_host_monitor WHERE proxy_host_id = $1
+	 ON CONFLICT DO NOTHING`,
+}
+
+// CopyOwnRows gives a clone the source's rows named in copyOwnRowsSQL, all or
+// none.
+func (r *ProxyHostRepository) CopyOwnRows(ctx context.Context, sourceID, targetID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, query := range copyOwnRowsSQL {
+		if _, err := tx.ExecContext(ctx, query, sourceID, targetID); err != nil {
+			return fmt.Errorf("failed to copy the host's own rows: %w", err)
+		}
+	}
+	return tx.Commit()
 }

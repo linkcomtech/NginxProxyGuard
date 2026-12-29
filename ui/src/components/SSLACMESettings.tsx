@@ -1,15 +1,16 @@
 import { useId, useState, type ReactNode } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import {
-  getSystemSettings,
-  updateSystemSettings,
-  testACME,
-} from '../api/settings';
+import { getSystemSettings, updateSystemSettings } from '../api/settings';
 import type { SystemSettings, UpdateSystemSettingsRequest } from '../types/settings';
 import { HelpTip } from './common/HelpTip';
 import { usePermissions } from '../hooks/usePermissions';
-import { Button, ErrorBanner, Field, IconAlert, IconCheck, Input, Notice, PageHeader, Section, Skeleton, Switch, cx } from './ui';
+import { Button, ErrorBanner, Field, IconAlert, Input, Notice, PageHeader, Section, Skeleton, Switch, cx } from './ui';
+import { UnsavedGuard } from './shell/UnsavedGuard';
+import { withEdit } from '../utils/withEdit';
+
+/** What the scheduler makes of a stored value: 7 to 60 days, 30 when there is none. */
+const renewDays = (days: number | undefined) => (days && days >= 1 ? Math.min(Math.max(days, 7), 60) : 30);
 
 /** An on/off setting: label and description on the left, the switch on the right. */
 function ToggleRow({
@@ -41,8 +42,6 @@ function ToggleRow({
   );
 }
 
-const testTones = { ok: 'success', pending: 'warning', disabled: 'info' } as const;
-
 export default function SSLACMESettings() {
   const { t } = useTranslation(['settings', 'common']);
   const queryClient = useQueryClient();
@@ -71,12 +70,8 @@ export default function SSLACMESettings() {
     },
   });
 
-  const testACMEMutation = useMutation({
-    mutationFn: testACME,
-  });
-
   const handleChange = (key: keyof UpdateSystemSettingsRequest, value: string | number | boolean | object) => {
-    setEditedSettings((prev) => ({ ...prev, [key]: value }));
+    setEditedSettings((prev) => withEdit(prev, settings, key, value));
   };
 
   const handleSave = () => {
@@ -94,7 +89,6 @@ export default function SSLACMESettings() {
 
   const isModified = Object.keys(editedSettings).length > 0;
   const staging = getValue('acme_staging') ?? false;
-  const testResult = testACMEMutation.data;
 
   const header = (
     <PageHeader
@@ -138,6 +132,7 @@ export default function SSLACMESettings() {
 
   return (
     <div className="flex flex-col gap-4">
+      <UnsavedGuard when={isModified && canWrite} />
       {header}
 
       {/* Save Message */}
@@ -150,28 +145,7 @@ export default function SSLACMESettings() {
           <ErrorBanner title={saveMessage.text} onDismiss={() => setSaveMessage(null)} />
         ))}
 
-      {/* Test ACME Result */}
-      {testResult && (
-        <Notice role="status" tone={testTones[testResult.status as keyof typeof testTones] ?? 'info'}>
-          {t(`system.acme.testResult.${testResult.status}`, { defaultValue: testResult.message })}
-        </Notice>
-      )}
-      {testACMEMutation.error && (
-        <Notice role="alert" tone="danger">
-          {testACMEMutation.error.message}
-        </Notice>
-      )}
-
       <Section>
-        <ToggleRow
-          label={t('system.acme.enable.label')}
-          description={t('system.acme.enable.description')}
-          checked={getValue('acme_enabled') ?? true}
-          onChange={(v) => handleChange('acme_enabled', v)}
-          disabled={!canWrite}
-          title={noPermission}
-        />
-
         <Field
           label={
             <span className="inline-flex items-center">
@@ -211,16 +185,7 @@ export default function SSLACMESettings() {
         />
       </Section>
 
-      <Section title={t('system.acme.autoRenew.title')}>
-        <ToggleRow
-          label={t('system.acme.autoRenew.enableLabel')}
-          description={t('system.acme.autoRenew.enableDescription')}
-          checked={getValue('acme_auto_renew') ?? true}
-          onChange={(v) => handleChange('acme_auto_renew', v)}
-          disabled={!canWrite}
-          title={noPermission}
-        />
-
+      <Section title={t('system.acme.autoRenew.title')} description={t('system.acme.autoRenew.perCertificate')}>
         <Field
           label={
             <span className="inline-flex items-center">
@@ -236,10 +201,11 @@ export default function SSLACMESettings() {
                 <Input
                   {...control}
                   type="number"
-                  min="1"
+                  min="7"
                   max="60"
-                  value={getValue('acme_renew_days_before') ?? 30}
+                  value={editedSettings.acme_renew_days_before ?? renewDays(settings?.acme_renew_days_before)}
                   onChange={(e) => handleChange('acme_renew_days_before', parseInt(e.target.value))}
+                  onBlur={(e) => handleChange('acme_renew_days_before', renewDays(parseInt(e.target.value)))}
                   disabled={!canWrite}
                   className="text-end tabular-nums"
                 />
@@ -249,18 +215,6 @@ export default function SSLACMESettings() {
           )}
         </Field>
       </Section>
-
-      <div>
-        <Button
-          leadingIcon={<IconCheck />}
-          onClick={() => testACMEMutation.mutate()}
-          loading={testACMEMutation.isPending}
-          disabled={!canWrite}
-          title={noPermission}
-        >
-          {testACMEMutation.isPending ? t('system.buttons.test.testing') : t('system.acme.testButton')}
-        </Button>
-      </div>
     </div>
   );
 }

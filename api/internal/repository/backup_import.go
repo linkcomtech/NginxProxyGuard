@@ -39,6 +39,11 @@ func (r *BackupRepository) ImportAllData(ctx context.Context, data *model.Export
 		}
 	}
 
+	// Import Notification Channels (nothing refers to them)
+	if err := r.importNotificationChannels(ctx, tx, data.NotificationChannels); err != nil {
+		return nil, fmt.Errorf("failed to import notification channels: %w", err)
+	}
+
 	// Import DNS Providers first (certificates depend on them).
 	// Postgres aborts the whole transaction on a unique violation, so a backup
 	// carrying two is_default=true providers cannot be repaired by an in-tx
@@ -162,6 +167,16 @@ func (r *BackupRepository) ImportAllData(ctx context.Context, data *model.Export
 		hm.ProxyHostID = newID
 		if err := r.importHostMaintenance(ctx, tx, &hm); err != nil {
 			return nil, fmt.Errorf("failed to import maintenance mode for proxy host %s: %w", hm.ProxyHostID, err)
+		}
+	}
+
+	// Import the hosts' outage alert switches
+	for _, m := range data.HostMonitor {
+		if newID, ok := proxyHostIDMap[m.ProxyHostID]; ok {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO proxy_host_monitor (proxy_host_id, alerts) VALUES ($1, $2)
+				ON CONFLICT (proxy_host_id) DO UPDATE SET alerts = EXCLUDED.alerts`, newID, m.Alerts); err != nil {
+				return nil, fmt.Errorf("failed to import an outage alert switch: %w", err)
+			}
 		}
 	}
 
@@ -305,6 +320,11 @@ func (r *BackupRepository) ImportAllData(ctx context.Context, data *model.Export
 		if err := r.importGlobalWAF(ctx, tx, data.GlobalWAF); err != nil {
 			return nil, fmt.Errorf("failed to import global WAF: %w", err)
 		}
+	} else if _, err := tx.ExecContext(ctx, `DELETE FROM global_waf WHERE id = $1 AND updated_at = created_at`, model.SeededGlobalWAFID); err != nil {
+		// The backup is from an install that had no default. The one a new
+		// install begins with would start checking the restored hosts, so it
+		// goes, unless somebody has set it by hand.
+		return nil, fmt.Errorf("failed to clear the global WAF default: %w", err)
 	}
 
 	// Import Cloudflare Tunnel (Phase 1 token mode singleton)

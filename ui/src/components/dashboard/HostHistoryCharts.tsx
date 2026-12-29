@@ -57,7 +57,7 @@ function HistoryChart({
         {legend && (
           <ul className="flex flex-wrap gap-x-3 text-caption text-fg-muted">
             {legend.map((item) => (
-              <li key={item.label} className="flex items-center gap-1.5">
+              <li key={item.color} className="flex items-center gap-1.5">
                 <span aria-hidden="true" className="size-2 rounded-[2px]" style={{ backgroundColor: item.color }} />
                 {item.label}
               </li>
@@ -158,13 +158,13 @@ export default function HostHistoryCharts({ id, hidden }: { id: string; hidden: 
   }, [historyData?.data, i18n.language]);
 
   const pct = (value: number) => `${value.toFixed(1)}%`;
-  const [primary, secondary] = colors.data;
+  const [primary, secondary] = colors.series;
 
   return (
     <Card as="section" id={id} hidden={hidden} aria-label={t('hostResources.title')} className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span id={rangeLabelId} className="text-label text-fg-muted">
-          {t('hostResources.timeRange', 'Time Range')}
+          {t('hostResources.timeRange')}
         </span>
         <SegmentedControl
           size="sm"
@@ -225,7 +225,7 @@ export default function HostHistoryCharts({ id, hidden }: { id: string; hidden: 
         </div>
       ) : (
         <p className="py-6 text-center text-sm text-fg-subtle">
-          {t('hostResources.noData', 'No history data available yet. Data is collected every 30 seconds.')}
+          {t('hostResources.noData')}
         </p>
       )}
     </Card>

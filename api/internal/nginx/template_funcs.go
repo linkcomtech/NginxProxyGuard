@@ -19,12 +19,9 @@ func GetTemplateFuncMap(apiHost string) template.FuncMap {
 		"now": func() string {
 			return "auto-generated"
 		},
-		"escapeNginxPattern": func(s string) string {
-			// Normalize: first remove any existing escapes to handle already-escaped patterns
-			s = strings.ReplaceAll(s, `\"`, `"`)
-			// Then escape all double quotes for nginx double-quoted strings
-			return strings.ReplaceAll(s, `"`, `\"`)
-		},
+		// The pattern as nginx has always read it, but never past its quotes: a
+		// quote after an even number of backslashes used to end them.
+		"escapeNginxPattern": func(s string) string { return quoteNginxString(unquoteNginxString(s)) },
 		"certPath": func(h *model.ProxyHost) string {
 			// Use certificate ID if available, otherwise fall back to proxy host ID
 			if h.CertificateID != nil && *h.CertificateID != "" {
@@ -44,6 +41,7 @@ func GetTemplateFuncMap(apiHost string) template.FuncMap {
 			valid, _ := model.ParseIPWhitelist(s)
 			return valid
 		},
+		"localNetworks": func() []string { return model.LocalNetworks },
 		"sanitizeID": func(id string) string {
 			// Replace hyphens with underscores for nginx zone names
 			return strings.ReplaceAll(id, "-", "_")

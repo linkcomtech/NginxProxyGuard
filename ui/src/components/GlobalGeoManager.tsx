@@ -62,7 +62,7 @@ export function GlobalGeoManager() {
   })
 
   const isGeoIPAvailable =
-    !canReadGeoIPStatus || geoipStatus?.status === 'active' || (geoipStatus?.enabled && geoipStatus?.country_db)
+    !canReadGeoIPStatus || (geoipStatus?.enabled && geoipStatus?.country_db)
 
   const { data: countryCodes } = useQuery({
     queryKey: ['countryCodes'],
@@ -212,7 +212,7 @@ export function GlobalGeoManager() {
           </Section>
         )
       }
-      info={{ title: t('globalGeo.infoTitle'), description: t('globalGeo.infoDesc') }}
+      info={t('globalGeo.infoDesc')}
       save={{
         dirty,
         saving: mutation.isPending,
